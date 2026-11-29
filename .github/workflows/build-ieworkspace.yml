@@ -7,7 +7,9 @@ on:
 
 env:
   REGISTRY: ghcr.io
+  # Primary package name in lowercase (Docker requires lowercase tags)
   IMAGE_NAME: ieenterprises/ieworkspace
+  ALT_IMAGE_NAME: ieenterprises/iewebnative
 
 jobs:
   build-and-push:
@@ -25,13 +27,15 @@ jobs:
         with:
           registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          password: ${{ secrets.GH_PAT || secrets.GITHUB_TOKEN }}
 
       - name: Extract metadata (tags, labels)
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          images: |
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+            ${{ env.REGISTRY }}/${{ env.ALT_IMAGE_NAME }}
           tags: |
             type=raw,value=main
             type=sha,prefix=sha-
