@@ -1,4 +1,4 @@
-name: Build and Push ieWorkspace Image
+name: Build and Push ieWebNative Image
 
 on:
   push:
@@ -7,9 +7,7 @@ on:
 
 env:
   REGISTRY: ghcr.io
-  # Primary package name in lowercase (Docker requires lowercase tags)
-  IMAGE_NAME: ieenterprises/ieworkspace
-  ALT_IMAGE_NAME: ieenterprises/iewebnative
+  IMAGE_NAME: ieenterprises/iewebnative
 
 jobs:
   build-and-push:
@@ -33,9 +31,7 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
-          images: |
-            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-            ${{ env.REGISTRY }}/${{ env.ALT_IMAGE_NAME }}
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
           tags: |
             type=raw,value=main
             type=sha,prefix=sha-
