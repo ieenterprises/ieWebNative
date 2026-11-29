@@ -598,131 +598,354 @@ app.config['SECRET_KEY'] = os.getenv('FLASK_SECRET_KEY', 'iewebnative-secret-key
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-app.config['UPLOAD_FOLDER'] = os.path.join(BASE_DIR, 'uploads')
-app.config['BUILD_FOLDER'] = os.path.join(BASE_DIR, 'builds')
+app.config['UPLOAD_FOLDER'] = os.getenv('UPLOAD_FOLDER') or os.path.join(BASE_DIR, 'uploads')
+app.config['BUILD_FOLDER'] = os.getenv('BUILD_FOLDER') or os.path.join(BASE_DIR, 'builds')
+os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
+os.makedirs(app.config['BUILD_FOLDER'], exist_ok=True)
 app.config['FLUTTER_TEMPLATE'] = os.path.join(BASE_DIR, 'templates', 'webview_app')
 app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50MB max file size
 
-# ===== SQLite Database Setup (Built-in Auth & Local Project Storage) =====
+# ===== Database Setup: PostgreSQL & SQLite Dual Engine =====
 SQLITE_DB_PATH = os.path.join(BASE_DIR, 'app.db')
+DATABASE_URL = (
+    os.getenv('DATABASE_URL') or 
+    os.getenv('POSTGRES_URL') or 
+    os.getenv('POSTGRESQL_URL') or 
+    ''
+).strip()
+
+if not DATABASE_URL and os.getenv('DB_TYPE', '').lower() in ('postgres', 'postgresql'):
+    db_user = os.getenv('DB_USER', 'postgres')
+    db_pwd = os.getenv('DB_PWD') or os.getenv('DB_PASSWORD', '')
+    db_host = os.getenv('DB_HOST', 'localhost')
+    db_port = os.getenv('DB_PORT', '5432')
+    db_name = os.getenv('DB_NAME', 'postgres')
+    auth_part = f"{db_user}:{db_pwd}@" if db_pwd else f"{db_user}@"
+    DATABASE_URL = f"postgresql://{auth_part}{db_host}:{db_port}/{db_name}"
+
+try:
+    import psycopg2
+    from psycopg2.extras import DictCursor
+    PSYCOPG2_AVAILABLE = True
+except ImportError:
+    PSYCOPG2_AVAILABLE = False
+
+def convert_insert_or_replace_to_pg(query):
+    """Converts SQLite 'INSERT OR REPLACE' syntax to PostgreSQL 'ON CONFLICT DO UPDATE' syntax."""
+    match = re.match(
+        r'^\s*INSERT\s+OR\s+REPLACE\s+INTO\s+([a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)',
+        query,
+        re.IGNORECASE | re.DOTALL
+    )
+    if not match:
+        return query.replace('INSERT OR REPLACE INTO', 'INSERT INTO')
+    
+    table = match.group(1).strip()
+    cols_str = match.group(2)
+    vals_str = match.group(3)
+    
+    cols = [c.strip() for c in cols_str.split(',')]
+    pk = 'key' if table.lower() == 'settings' else 'id'
+    update_cols = [c for c in cols if c.lower() != pk]
+    if update_cols:
+        updates = ", ".join([f"{c} = EXCLUDED.{c}" for c in update_cols])
+        return f"INSERT INTO {table} ({cols_str}) VALUES ({vals_str}) ON CONFLICT ({pk}) DO UPDATE SET {updates}"
+    else:
+        return f"INSERT INTO {table} ({cols_str}) VALUES ({vals_str}) ON CONFLICT ({pk}) DO NOTHING"
+
+class PgCursorWrapper:
+    """Adapts PostgreSQL cursor to handle SQLite '?' parameter placeholders and row access."""
+    def __init__(self, cursor):
+        self._cursor = cursor
+
+    def execute(self, query, params=None):
+        clean_q = query
+        if 'INSERT OR REPLACE INTO' in clean_q.upper():
+            clean_q = convert_insert_or_replace_to_pg(clean_q)
+        pg_query = clean_q.replace('?', '%s')
+        if params is not None:
+            return self._cursor.execute(pg_query, params)
+        return self._cursor.execute(pg_query)
+
+    def fetchone(self):
+        return self._cursor.fetchone()
+
+    def fetchall(self):
+        return self._cursor.fetchall()
+
+    def fetchmany(self, size=None):
+        return self._cursor.fetchmany(size) if size else self._cursor.fetchmany()
+
+    @property
+    def rowcount(self):
+        return self._cursor.rowcount
+
+    @property
+    def description(self):
+        return self._cursor.description
+
+    def close(self):
+        self._cursor.close()
+
+    def __iter__(self):
+        return iter(self._cursor)
+
+    def __getattr__(self, name):
+        return getattr(self._cursor, name)
+
+class PgConnectionWrapper:
+    """Wraps psycopg2 connection to mimic sqlite3.Connection with row_factory."""
+    def __init__(self, conn):
+        self._conn = conn
+
+    def cursor(self):
+        return PgCursorWrapper(self._conn.cursor(cursor_factory=DictCursor))
+
+    def execute(self, query, params=None):
+        cur = self.cursor()
+        cur.execute(query, params)
+        return cur
+
+    def commit(self):
+        return self._conn.commit()
+
+    def rollback(self):
+        return self._conn.rollback()
+
+    def close(self):
+        return self._conn.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if exc_type is None:
+            self.commit()
+        else:
+            self.rollback()
+        self.close()
+
+def is_postgres_active():
+    """Returns True if PostgreSQL is configured and psycopg2 is available."""
+    return bool(DATABASE_URL and PSYCOPG2_AVAILABLE)
 
 def get_db_connection():
-    """Get connection to SQLite database with Row factory"""
+    """Get database connection: PostgreSQL if configured, otherwise SQLite with Row factory."""
+    if is_postgres_active():
+        try:
+            url = DATABASE_URL
+            if url.startswith('postgres://'):
+                url = url.replace('postgres://', 'postgresql://', 1)
+            conn = psycopg2.connect(url)
+            return PgConnectionWrapper(conn)
+        except Exception as e:
+            logger.warning(f"Failed to connect to PostgreSQL: {e}. Falling back to SQLite.")
+
     conn = sqlite3.connect(SQLITE_DB_PATH)
     conn.row_factory = sqlite3.Row
     return conn
 
-def init_sqlite_db():
-    """Create SQLite tables for users, projects, and builds if they don't exist"""
+def init_db():
+    """Create tables in PostgreSQL or SQLite if they don't exist"""
     try:
         conn = get_db_connection()
-        cursor = conn.cursor()
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS users (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                email TEXT UNIQUE NOT NULL,
-                password_hash TEXT NOT NULL,
-                created_at TEXT NOT NULL
-            )
-        ''')
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS projects (
-                id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                name TEXT NOT NULL,
-                web_url TEXT,
-                description TEXT,
-                app_version TEXT DEFAULT '1.0.0',
-                build_number INTEGER DEFAULT 1,
-                package_name TEXT,
-                icon_url TEXT,
-                splash_url TEXT,
-                settings_json TEXT,
-                keystore_json TEXT,
-                apple_json TEXT,
-                builds_json TEXT,
-                created_at TEXT NOT NULL,
-                updated_at TEXT NOT NULL
-            )
-        ''')
-        # Ensure builds_json and error_url columns exist if projects table was previously created without them
-        try:
-            cols = [col[1] for col in cursor.execute('PRAGMA table_info(projects)').fetchall()]
-            if 'builds_json' not in cols:
-                cursor.execute('ALTER TABLE projects ADD COLUMN builds_json TEXT')
-            if 'error_url' not in cols:
-                cursor.execute('ALTER TABLE projects ADD COLUMN error_url TEXT')
-        except Exception as col_err:
-            logger.debug(f"Column check notice: {col_err}")
+        is_pg = is_postgres_active() and isinstance(conn, PgConnectionWrapper)
 
-        # Ensure picture, role, subscription_status, subscription_expiry, plan_id, plan_name, features_json exist in users table
-        try:
-            user_cols = [col[1] for col in cursor.execute('PRAGMA table_info(users)').fetchall()]
-            if 'picture' not in user_cols:
-                cursor.execute('ALTER TABLE users ADD COLUMN picture TEXT')
-            if 'role' not in user_cols:
-                cursor.execute("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'")
-            if 'subscription_status' not in user_cols:
-                cursor.execute("ALTER TABLE users ADD COLUMN subscription_status TEXT DEFAULT 'inactive'")
-            if 'subscription_expiry' not in user_cols:
-                cursor.execute("ALTER TABLE users ADD COLUMN subscription_expiry INTEGER DEFAULT NULL")
-            if 'plan_id' not in user_cols:
-                cursor.execute("ALTER TABLE users ADD COLUMN plan_id TEXT DEFAULT NULL")
-            if 'plan_name' not in user_cols:
-                cursor.execute("ALTER TABLE users ADD COLUMN plan_name TEXT DEFAULT NULL")
-            if 'features_json' not in user_cols:
-                cursor.execute("ALTER TABLE users ADD COLUMN features_json TEXT DEFAULT NULL")
-        except Exception as user_col_err:
-            logger.debug(f"User column check notice: {user_col_err}")
+        if is_pg:
+            # PostgreSQL schema creation
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    email TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    picture TEXT,
+                    role TEXT DEFAULT 'user',
+                    subscription_status TEXT DEFAULT 'inactive',
+                    subscription_expiry BIGINT DEFAULT NULL,
+                    plan_id TEXT DEFAULT NULL,
+                    plan_name TEXT DEFAULT NULL,
+                    features_json TEXT DEFAULT NULL
+                )
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    web_url TEXT,
+                    description TEXT,
+                    app_version TEXT DEFAULT '1.0.0',
+                    build_number INTEGER DEFAULT 1,
+                    package_name TEXT,
+                    icon_url TEXT,
+                    splash_url TEXT,
+                    settings_json TEXT,
+                    keystore_json TEXT,
+                    apple_json TEXT,
+                    builds_json TEXT,
+                    error_url TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS builds (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    user_id TEXT NOT NULL,
+                    app_name TEXT,
+                    platform TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    outputs_json TEXT,
+                    artifacts_json TEXT,
+                    created_at TEXT NOT NULL
+                )
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS subscription_requests (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    months_requested INTEGER NOT NULL,
+                    receipt_url TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at BIGINT NOT NULL,
+                    plan_id TEXT DEFAULT NULL,
+                    plan_name TEXT DEFAULT NULL,
+                    features_json TEXT DEFAULT NULL
+                )
+            ''')
+            conn.execute('''
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL
+                )
+            ''')
+            for col_sql in [
+                "ALTER TABLE projects ADD COLUMN IF NOT EXISTS builds_json TEXT",
+                "ALTER TABLE projects ADD COLUMN IF NOT EXISTS error_url TEXT",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS picture TEXT",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS role TEXT DEFAULT 'user'",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_status TEXT DEFAULT 'inactive'",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS subscription_expiry BIGINT DEFAULT NULL",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_id TEXT DEFAULT NULL",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS plan_name TEXT DEFAULT NULL",
+                "ALTER TABLE users ADD COLUMN IF NOT EXISTS features_json TEXT DEFAULT NULL",
+                "ALTER TABLE subscription_requests ADD COLUMN IF NOT EXISTS plan_id TEXT DEFAULT NULL",
+                "ALTER TABLE subscription_requests ADD COLUMN IF NOT EXISTS plan_name TEXT DEFAULT NULL",
+                "ALTER TABLE subscription_requests ADD COLUMN IF NOT EXISTS features_json TEXT DEFAULT NULL",
+            ]:
+                try:
+                    conn.execute(col_sql)
+                except Exception as ce:
+                    logger.debug(f"Postgres column check notice: {ce}")
+        else:
+            # SQLite schema creation
+            cursor = conn.cursor()
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS users (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    email TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+            ''')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS projects (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    web_url TEXT,
+                    description TEXT,
+                    app_version TEXT DEFAULT '1.0.0',
+                    build_number INTEGER DEFAULT 1,
+                    package_name TEXT,
+                    icon_url TEXT,
+                    splash_url TEXT,
+                    settings_json TEXT,
+                    keystore_json TEXT,
+                    apple_json TEXT,
+                    builds_json TEXT,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+            ''')
+            try:
+                cols = [col[1] for col in cursor.execute('PRAGMA table_info(projects)').fetchall()]
+                if 'builds_json' not in cols:
+                    cursor.execute('ALTER TABLE projects ADD COLUMN builds_json TEXT')
+                if 'error_url' not in cols:
+                    cursor.execute('ALTER TABLE projects ADD COLUMN error_url TEXT')
+            except Exception as col_err:
+                logger.debug(f"Column check notice: {col_err}")
 
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS builds (
-                id TEXT PRIMARY KEY,
-                project_id TEXT,
-                user_id TEXT NOT NULL,
-                app_name TEXT,
-                platform TEXT NOT NULL,
-                status TEXT NOT NULL,
-                outputs_json TEXT,
-                artifacts_json TEXT,
-                created_at TEXT NOT NULL
-            )
-        ''')
+            try:
+                user_cols = [col[1] for col in cursor.execute('PRAGMA table_info(users)').fetchall()]
+                if 'picture' not in user_cols:
+                    cursor.execute('ALTER TABLE users ADD COLUMN picture TEXT')
+                if 'role' not in user_cols:
+                    cursor.execute("ALTER TABLE users ADD COLUMN role TEXT DEFAULT 'user'")
+                if 'subscription_status' not in user_cols:
+                    cursor.execute("ALTER TABLE users ADD COLUMN subscription_status TEXT DEFAULT 'inactive'")
+                if 'subscription_expiry' not in user_cols:
+                    cursor.execute("ALTER TABLE users ADD COLUMN subscription_expiry INTEGER DEFAULT NULL")
+                if 'plan_id' not in user_cols:
+                    cursor.execute("ALTER TABLE users ADD COLUMN plan_id TEXT DEFAULT NULL")
+                if 'plan_name' not in user_cols:
+                    cursor.execute("ALTER TABLE users ADD COLUMN plan_name TEXT DEFAULT NULL")
+                if 'features_json' not in user_cols:
+                    cursor.execute("ALTER TABLE users ADD COLUMN features_json TEXT DEFAULT NULL")
+            except Exception as user_col_err:
+                logger.debug(f"User column check notice: {user_col_err}")
 
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS subscription_requests (
-                id TEXT PRIMARY KEY,
-                user_id TEXT NOT NULL,
-                email TEXT NOT NULL,
-                months_requested INTEGER NOT NULL,
-                receipt_url TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'pending',
-                created_at INTEGER NOT NULL
-            )
-        ''')
-        # Ensure plan_id, plan_name, features_json exist in subscription_requests
-        try:
-            req_cols = [col[1] for col in cursor.execute('PRAGMA table_info(subscription_requests)').fetchall()]
-            if 'plan_id' not in req_cols:
-                cursor.execute("ALTER TABLE subscription_requests ADD COLUMN plan_id TEXT DEFAULT NULL")
-            if 'plan_name' not in req_cols:
-                cursor.execute("ALTER TABLE subscription_requests ADD COLUMN plan_name TEXT DEFAULT NULL")
-            if 'features_json' not in req_cols:
-                cursor.execute("ALTER TABLE subscription_requests ADD COLUMN features_json TEXT DEFAULT NULL")
-        except Exception as req_col_err:
-            logger.debug(f"Req column check notice: {req_col_err}")
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS builds (
+                    id TEXT PRIMARY KEY,
+                    project_id TEXT,
+                    user_id TEXT NOT NULL,
+                    app_name TEXT,
+                    platform TEXT NOT NULL,
+                    status TEXT NOT NULL,
+                    outputs_json TEXT,
+                    artifacts_json TEXT,
+                    created_at TEXT NOT NULL
+                )
+            ''')
 
-        cursor.execute('''
-            CREATE TABLE IF NOT EXISTS settings (
-                key TEXT PRIMARY KEY,
-                value_json TEXT NOT NULL
-            )
-        ''')
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS subscription_requests (
+                    id TEXT PRIMARY KEY,
+                    user_id TEXT NOT NULL,
+                    email TEXT NOT NULL,
+                    months_requested INTEGER NOT NULL,
+                    receipt_url TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'pending',
+                    created_at INTEGER NOT NULL
+                )
+            ''')
+            try:
+                req_cols = [col[1] for col in cursor.execute('PRAGMA table_info(subscription_requests)').fetchall()]
+                if 'plan_id' not in req_cols:
+                    cursor.execute("ALTER TABLE subscription_requests ADD COLUMN plan_id TEXT DEFAULT NULL")
+                if 'plan_name' not in req_cols:
+                    cursor.execute("ALTER TABLE subscription_requests ADD COLUMN plan_name TEXT DEFAULT NULL")
+                if 'features_json' not in req_cols:
+                    cursor.execute("ALTER TABLE subscription_requests ADD COLUMN features_json TEXT DEFAULT NULL")
+            except Exception as req_col_err:
+                logger.debug(f"Req column check notice: {req_col_err}")
+
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value_json TEXT NOT NULL
+                )
+            ''')
 
         # Seed or upgrade default payment settings if not present
-        cursor.execute('SELECT value_json FROM settings WHERE key = ?', ('payment',))
-        row = cursor.fetchone()
+        row = conn.execute('SELECT value_json FROM settings WHERE key = ?', ('payment',)).fetchone()
         if not row:
             default_payment = {
                 "price1Month": 15000,
@@ -736,10 +959,10 @@ def init_sqlite_db():
                 "contactEmail": "billing@iewebnative.com",
                 "contactPhone": "+2348000000000"
             }
-            cursor.execute('INSERT INTO settings (key, value_json) VALUES (?, ?)', ('payment', json.dumps(default_payment)))
+            conn.execute('INSERT INTO settings (key, value_json) VALUES (?, ?)', ('payment', json.dumps(default_payment)))
         else:
             try:
-                existing_data = json.loads(row[0])
+                existing_data = json.loads(row[0] if isinstance(row, tuple) else row['value_json'])
                 base_p = existing_data.get('price1Month') or existing_data.get('pricePerMonth') or 15000
                 needs_update = False
                 if 'price1Month' not in existing_data:
@@ -758,28 +981,34 @@ def init_sqlite_db():
                     existing_data['pricePerMonth'] = int(base_p)
                     needs_update = True
                 if needs_update:
-                    cursor.execute('UPDATE settings SET value_json = ? WHERE key = ?', (json.dumps(existing_data), 'payment'))
+                    conn.execute('UPDATE settings SET value_json = ? WHERE key = ?', (json.dumps(existing_data), 'payment'))
             except Exception as ue:
                 logger.debug(f"Upgrade settings notice: {ue}")
 
         # Seed default subscription plans if not present
-        cursor.execute("SELECT value_json FROM settings WHERE key = 'plans'")
-        if not cursor.fetchone():
+        plans_row = conn.execute("SELECT value_json FROM settings WHERE key = 'plans'").fetchone()
+        if not plans_row:
             default_plans = [
                 {"id": "plan_1m", "name": "1 Month", "months": 1, "price": 15000, "badge": "", "subtitle": "Billed monthly"},
                 {"id": "plan_3m", "name": "3 Months", "months": 3, "price": 45000, "badge": "Popular", "subtitle": "Quarterly access"},
                 {"id": "plan_6m", "name": "6 Months", "months": 6, "price": 81000, "badge": "Save 10%", "subtitle": "Semi-annual access"},
                 {"id": "plan_12m", "name": "12 Months", "months": 12, "price": 150000, "badge": "Best Value", "subtitle": "Annual VIP access"}
             ]
-            cursor.execute("INSERT INTO settings (key, value_json) VALUES ('plans', ?)", (json.dumps(default_plans),))
+            conn.execute("INSERT INTO settings (key, value_json) VALUES ('plans', ?)", (json.dumps(default_plans),))
 
         conn.commit()
         conn.close()
-        logger.info("SQLite database initialized at %s", SQLITE_DB_PATH)
+        db_type_name = "PostgreSQL" if is_pg else "SQLite"
+        target_info = DATABASE_URL.split('@')[-1] if is_pg else SQLITE_DB_PATH
+        logger.info(f"{db_type_name} database initialized successfully ({target_info})")
+        print(f"[{db_type_name}] Database initialized successfully")
     except Exception as e:
-        logger.error("Failed to initialize SQLite database: %s", e)
+        logger.error(f"Failed to initialize database: {e}")
+        print(f"[Database] Warning: Failed to initialize database: {e}")
 
-init_sqlite_db()
+# Keep alias for backward compatibility
+init_sqlite_db = init_db
+init_db()
 
 # ===== Subscription & Admin System Constants & Helpers =====
 

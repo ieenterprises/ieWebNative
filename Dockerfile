@@ -4,9 +4,11 @@ FROM python:3.11-slim
 # Set working directory
 WORKDIR /app
 
-# Install system dependencies (if needed later)
-RUN apt-get update && apt-get install -y \
+# Install system dependencies (including libpq for PostgreSQL support)
+RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
+    libpq-dev \
+    curl \
     && rm -rf /var/lib/apt/lists/*
 
 # Copy requirements first (better caching)
@@ -18,12 +20,20 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Copy application code
 COPY . .
 
-# Expose Flask port
-EXPOSE 5000
+# Create persistent storage directories
+RUN mkdir -p /app/uploads /app/builds
+
+# Expose ports
+EXPOSE 5000 80
 
 # Environment variables
 ENV FLASK_ENV=production
 ENV PYTHONUNBUFFERED=1
+ENV PORT=5000
 
-# Run the application
+# Healthcheck
+HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
+    CMD curl -f http://localhost:${PORT}/ || exit 1
+
+# Run application
 CMD ["python", "app.py"]
