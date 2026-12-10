@@ -4,10 +4,12 @@ FROM python:3.11-slim
 # Set working directory
 WORKDIR /app
 
-# Install system dependencies (including libpq for PostgreSQL support)
+# Install system dependencies (including libpq for PostgreSQL support and git for cloud builds)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     libpq-dev \
+    git \
+    ca-certificates \
     curl \
     && rm -rf /var/lib/apt/lists/*
 
