@@ -11,6 +11,7 @@ import zipfile
 import tempfile
 import base64
 import hashlib
+import hmac
 import plistlib
 import platform
 from functools import wraps
@@ -49,12 +50,20 @@ logger = logging.getLogger(__name__)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
+# Dual-Mode Backend Switch: 'firebase' (Cloud Managed) or 'postgres' / 'sqlite' (Self-Hosted / Render)
+DATA_BACKEND = os.getenv('DATA_BACKEND', '').strip().lower()
+DATA_DIR = os.getenv('DATA_DIR', '').strip()
+
 # Initialize Firebase Admin SDK
 firebase_initialized = False
 db = None
 
 def init_firebase():
     global firebase_initialized, db
+    if DATA_BACKEND in ('postgres', 'postgresql', 'sqlite', 'local'):
+        logger.info("DATA_BACKEND=%s: Skipping Firebase Admin SDK; using %s & Persistent Disk.", DATA_BACKEND, DATA_BACKEND)
+        print(f"[Dual-Mode] DATA_BACKEND={DATA_BACKEND}: Using local/PostgreSQL database and disk storage.")
+        return
     if not firebase_initialized:
         try:
             cred = None
@@ -109,6 +118,8 @@ init_firebase()
 
 # Firebase configuration for client-side
 def get_firebase_config():
+    if DATA_BACKEND in ('postgres', 'postgresql', 'sqlite', 'local'):
+        return {}
     return {
         'api_key': os.getenv('FIREBASE_API_KEY', ''),
         'auth_domain': os.getenv('FIREBASE_AUTH_DOMAIN', ''),
@@ -598,15 +609,15 @@ app.config['SECRET_KEY'] = os.getenv('FLASK_SECRET_KEY', 'iewebnative-secret-key
 app.config['PERMANENT_SESSION_LIFETIME'] = timedelta(days=30)
 app.config['SESSION_COOKIE_HTTPONLY'] = True
 app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
-app.config['UPLOAD_FOLDER'] = os.getenv('UPLOAD_FOLDER') or os.path.join(BASE_DIR, 'uploads')
-app.config['BUILD_FOLDER'] = os.getenv('BUILD_FOLDER') or os.path.join(BASE_DIR, 'builds')
+app.config['UPLOAD_FOLDER'] = os.getenv('UPLOAD_FOLDER') or (os.path.join(DATA_DIR, 'uploads') if DATA_DIR else os.path.join(BASE_DIR, 'uploads'))
+app.config['BUILD_FOLDER'] = os.getenv('BUILD_FOLDER') or (os.path.join(DATA_DIR, 'builds') if DATA_DIR else os.path.join(BASE_DIR, 'builds'))
 os.makedirs(app.config['UPLOAD_FOLDER'], exist_ok=True)
 os.makedirs(app.config['BUILD_FOLDER'], exist_ok=True)
 app.config['FLUTTER_TEMPLATE'] = os.path.join(BASE_DIR, 'templates', 'webview_app')
 app.config['MAX_CONTENT_LENGTH'] = 50 * 1024 * 1024  # 50MB max file size
 
 # ===== Database Setup: PostgreSQL & SQLite Dual Engine =====
-SQLITE_DB_PATH = os.path.join(BASE_DIR, 'app.db')
+SQLITE_DB_PATH = os.getenv('SQLITE_DB_PATH') or (os.path.join(DATA_DIR, 'app.db') if DATA_DIR else os.path.join(BASE_DIR, 'app.db'))
 DATABASE_URL = (
     os.getenv('DATABASE_URL') or 
     os.getenv('POSTGRES_URL') or 
@@ -1013,6 +1024,90 @@ init_db()
 # ===== Subscription & Admin System Constants & Helpers =====
 
 ADMIN_SETUP_KEY = os.getenv('ADMIN_SETUP_KEY', 'ieResearchAdmin2026!')
+ADMIN_EMAIL = os.getenv('ADMIN_EMAIL', '').strip().lower()
+ADMIN_PASSWORD = os.getenv('ADMIN_PASSWORD', '')
+ADMIN_NAME = os.getenv('ADMIN_NAME', 'Administrator').strip() or 'Administrator'
+
+def ensure_env_admin_account():
+    """
+    If ADMIN_EMAIL and ADMIN_PASSWORD are configured in .env / environment variables,
+    ensure that account exists with role='admin' and active lifetime access across
+    SQLite/PostgreSQL and Firebase (when enabled).
+    """
+    if not ADMIN_EMAIL or not ADMIN_PASSWORD:
+        return None
+    try:
+        resolved_uid = None
+        if firebase_initialized or (firebase_admin._apps and len(firebase_admin._apps) > 0):
+            try:
+                fb_u = firebase_auth.get_user_by_email(ADMIN_EMAIL)
+                if fb_u:
+                    resolved_uid = fb_u.uid
+            except Exception:
+                pass
+
+        conn = get_db_connection()
+        # Enforce exclusive admin access for ADMIN_EMAIL: demote any other admin accounts
+        try:
+            conn.execute(
+                "UPDATE users SET role = 'user' WHERE role = 'admin' AND LOWER(email) != ?",
+                (ADMIN_EMAIL,)
+            )
+        except Exception:
+            pass
+
+        existing = conn.execute('SELECT * FROM users WHERE email = ?', (ADMIN_EMAIL,)).fetchone()
+        password_hash = generate_password_hash(ADMIN_PASSWORD)
+        now_str = datetime.utcnow().isoformat()
+
+        if existing:
+            user_id = resolved_uid or existing['id']
+            old_id = existing['id']
+            conn.execute(
+                "UPDATE users SET id = ?, name = ?, password_hash = ?, role = 'admin', subscription_status = 'active', subscription_expiry = NULL WHERE id = ?",
+                (user_id, ADMIN_NAME, password_hash, old_id)
+            )
+            if old_id != user_id:
+                try:
+                    conn.execute("UPDATE projects SET user_id = ? WHERE user_id = ?", (user_id, old_id))
+                    conn.execute("UPDATE builds SET user_id = ? WHERE user_id = ?", (user_id, old_id))
+                    conn.execute("UPDATE subscription_requests SET user_id = ? WHERE user_id = ?", (user_id, old_id))
+                except Exception:
+                    pass
+        else:
+            user_id = resolved_uid or str(uuid.uuid4())
+            conn.execute(
+                "INSERT INTO users (id, name, email, password_hash, created_at, role, subscription_status, subscription_expiry) VALUES (?, ?, ?, ?, ?, 'admin', 'active', NULL)",
+                (user_id, ADMIN_NAME, ADMIN_EMAIL, password_hash, now_str)
+            )
+        conn.commit()
+        conn.close()
+
+        if db:
+            try:
+                db.collection('users').document(user_id).set({
+                    'uid': user_id,
+                    'name': ADMIN_NAME,
+                    'email': ADMIN_EMAIL,
+                    'role': 'admin',
+                    'subscriptionStatus': 'active',
+                    'subscriptionExpiry': None,
+                    'updatedAt': firestore.SERVER_TIMESTAMP
+                }, merge=True)
+            except Exception as fe:
+                logger.debug(f"Env admin Firestore sync notice: {fe}")
+
+        try:
+            sync_user_to_firebase_auth(user_id, ADMIN_EMAIL, password=ADMIN_PASSWORD, display_name=ADMIN_NAME, role='admin')
+        except Exception as fbe:
+            logger.debug(f"Env admin Firebase Auth sync notice: {fbe}")
+
+        return user_id
+    except Exception as e:
+        logger.warning(f"Failed to provision env admin account: {e}")
+        return None
+
+ensure_env_admin_account()
 
 def get_payment_settings():
     """Get current payment settings from Firestore or SQLite"""
@@ -1366,6 +1461,27 @@ def get_user_subscription(user_id):
             pass
 
     # Admins always have active status, lifetime access, and ALL features unconditionally
+    # If ADMIN_EMAIL is configured in .env, ONLY that email can hold admin privileges
+    if ADMIN_EMAIL:
+        resolved_email = ''
+        try:
+            conn_em = get_db_connection()
+            row_em = conn_em.execute('SELECT email FROM users WHERE id = ? OR email = ?', (user_id, user_id)).fetchone()
+            conn_em.close()
+            if row_em and row_em['email']:
+                resolved_email = str(row_em['email']).strip().lower()
+        except Exception:
+            pass
+        if not resolved_email and db:
+            try:
+                udoc_em = db.collection('users').document(user_id).get()
+                if udoc_em.exists:
+                    resolved_email = str((udoc_em.to_dict() or {}).get('email', '')).strip().lower()
+            except Exception:
+                pass
+        if resolved_email:
+            role = 'admin' if resolved_email == ADMIN_EMAIL else ('user' if role == 'admin' else role)
+
     if role == 'admin':
         return {
             'role': 'admin',
@@ -3987,8 +4103,29 @@ def api_login():
         user_picture = (user['picture'] if user and 'picture' in user.keys() and user['picture'] else '')
         role = user['role'] if user and 'role' in user.keys() and user['role'] else 'user'
 
+        # 0. Check .env / environment-configured Master Admin credentials
+        if ADMIN_EMAIL and ADMIN_PASSWORD and email == ADMIN_EMAIL and hmac.compare_digest(password, ADMIN_PASSWORD):
+            env_uid = ensure_env_admin_account()
+            authenticated = True
+            role = 'admin'
+            user_name = ADMIN_NAME
+            if env_uid:
+                user_id = env_uid
+            elif not user_id:
+                user_id = str(uuid.uuid4())
+            # Refresh local user row after provisioning
+            try:
+                conn_ref = get_db_connection()
+                user = conn_ref.execute('SELECT * FROM users WHERE email = ?', (email,)).fetchone()
+                conn_ref.close()
+                if user:
+                    user_id = user['id']
+                    user_picture = (user['picture'] if 'picture' in user.keys() and user['picture'] else user_picture)
+            except Exception:
+                pass
+
         # 1. Check local SQLite password hash first if a valid hash exists
-        if user and user['password_hash'] and not user['password_hash'].startswith('dummy_') and user['password_hash'] != 'FIREBASE_AUTH':
+        if not authenticated and user and user['password_hash'] and not user['password_hash'].startswith('dummy_') and user['password_hash'] != 'FIREBASE_AUTH':
             try:
                 if check_password_hash(user['password_hash'], password):
                     authenticated = True
@@ -4050,6 +4187,10 @@ def api_login():
 
         if role != 'admin' and user and user['role'] == 'admin':
             role = 'admin'
+
+        # Enforce exclusive ADMIN_EMAIL rule when configured in .env
+        if ADMIN_EMAIL:
+            role = 'admin' if email == ADMIN_EMAIL else 'user'
 
         # 4. Auto-heal SQLite: update password_hash to a fresh valid werkzeug hash and align UID
         new_hash = generate_password_hash(password)
@@ -4279,6 +4420,10 @@ def api_firebase_session():
                     role = 'admin'
             except Exception:
                 pass
+
+        # Enforce exclusive ADMIN_EMAIL rule when configured in .env
+        if ADMIN_EMAIL:
+            role = 'admin' if email == ADMIN_EMAIL else 'user'
 
         if role == 'admin':
             sub_status = 'active'
@@ -4950,10 +5095,16 @@ def api_admin_setup():
         return jsonify({
             'success': True,
             'adminExists': admins_count > 0,
-            'adminCount': admins_count
+            'adminCount': admins_count,
+            'envAdminConfigured': bool(ADMIN_EMAIL and ADMIN_PASSWORD)
         })
 
     # POST - Admin registration / bootstrap
+    if ADMIN_EMAIL:
+        return jsonify({
+            'success': False,
+            'error': 'Admin registration is disabled. Sign in on /auth with the configured ADMIN_EMAIL.'
+        }), 403
     try:
         data = request.json or {}
         name = data.get('name', 'Admin').strip() or 'Admin'
@@ -6458,12 +6609,12 @@ def auth_page():
 
 @app.route('/admin/login')
 def admin_login_page():
-    """Admin login and setup bootstrap gateway"""
+    """Redirect to unified /auth sign-in page (or /admin if already authenticated as admin)"""
     if 'user_id' in session:
         sub = get_user_subscription(session['user_id'])
         if sub.get('role') == 'admin':
             return redirect(url_for('admin_page'))
-    return render_template('admin_login.html', firebase_config=get_firebase_config())
+    return redirect(url_for('auth_page'))
 
 
 @app.route('/admin')
@@ -10168,6 +10319,33 @@ def delete_build_by_id(build_id):
     except Exception as e:
         logger.exception("Failed to delete build")
         return jsonify({'error': f'Failed to delete build: {str(e)}'}), 500
+
+@app.route('/api/v1/health', methods=['GET'])
+@app.route('/health', methods=['GET'])
+def api_health_check():
+    """Health check endpoint for Render / Docker / load balancers"""
+    db_ok = False
+    db_engine = 'postgres' if is_postgres_active() else 'sqlite'
+    try:
+        conn = get_db_connection()
+        conn.execute('SELECT 1').fetchone()
+        conn.close()
+        db_ok = True
+    except Exception:
+        db_ok = False
+
+    active_mode = DATA_BACKEND or ('firebase' if is_firebase_enabled() else db_engine)
+    return jsonify({
+        'status': 'ok' if db_ok else 'degraded',
+        'service': 'ieWebNative',
+        'data_backend': active_mode,
+        'database': db_engine,
+        'database_connected': db_ok,
+        'firebase_enabled': is_firebase_enabled(),
+        'upload_folder': app.config['UPLOAD_FOLDER'],
+        'build_folder': app.config['BUILD_FOLDER']
+    }), (200 if db_ok else 503)
+
 
 if __name__ == '__main__':
     import argparse

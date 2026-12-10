@@ -1,66 +1,39 @@
 services:
-  # ieWebNative Web Service
   - type: web
-    name: iewebnative
-    runtime: image
+    name: iewebnative-app
+    env: docker
     image:
       url: ghcr.io/ieenterprises/iewebnative:main
     plan: starter
-    region: frankfurt
-    healthCheckPath: /
+    healthCheckPath: /api/v1/health
     disk:
       name: iewebnative-data
-      mountPath: /app/uploads
+      mountPath: /app/data
       sizeGB: 20
     envVars:
       - key: PORT
-        value: 80
-      - key: FLASK_ENV
-        value: production
-      - key: PYTHONUNBUFFERED
-        value: "1"
-      - key: SECRET_KEY
-        generateValue: true
-      - key: DB_TYPE
+        value: 5000
+      - key: DATA_BACKEND
         value: postgres
+      - key: DATA_DIR
+        value: /app/data
       - key: DATABASE_URL
         fromDatabase:
           name: iewebnative-db
           property: connectionString
-      - key: DB_HOST
-        fromDatabase:
-          name: iewebnative-db
-          property: host
-      - key: DB_PORT
-        fromDatabase:
-          name: iewebnative-db
-          property: port
-      - key: DB_NAME
-        fromDatabase:
-          name: iewebnative-db
-          property: database
-      - key: DB_USER
-        fromDatabase:
-          name: iewebnative-db
-          property: user
-      - key: DB_PWD
-        fromDatabase:
-          name: iewebnative-db
-          property: password
-      - key: UPLOAD_FOLDER
-        value: /app/uploads
-      - key: BUILD_FOLDER
-        value: /app/uploads/builds
-      # Firebase switch (Leave empty to use PostgreSQL; add JSON to enable Firebase)
-      - key: FIREBASE_SERVICE_ACCOUNT_JSON
-        value: ""
-      - key: FIREBASE_STORAGE_BUCKET
-        value: ""
+      - key: FLASK_SECRET_KEY
+        generateValue: true
+      - key: ADMIN_EMAIL
+        sync: false
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: ADMIN_NAME
+        value: Administrator
+      - key: GITHUB_TOKEN
+        sync: false
 
-# Managed PostgreSQL Database
 databases:
   - name: iewebnative-db
     databaseName: iewebnative
     user: iewebnative_user
     plan: starter
-    region: frankfurt

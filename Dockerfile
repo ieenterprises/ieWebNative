@@ -21,7 +21,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . .
 
 # Create persistent storage directories
-RUN mkdir -p /app/uploads /app/builds
+RUN mkdir -p /app/uploads /app/builds /app/data/uploads /app/data/builds
 
 # Expose ports
 EXPOSE 5000 80
@@ -33,7 +33,7 @@ ENV PORT=5000
 
 # Healthcheck
 HEALTHCHECK --interval=30s --timeout=5s --start-period=15s --retries=3 \
-    CMD curl -f http://localhost:${PORT}/ || exit 1
+    CMD curl -f http://localhost:${PORT}/api/v1/health || exit 1
 
 # Run application
 CMD ["python", "app.py"]

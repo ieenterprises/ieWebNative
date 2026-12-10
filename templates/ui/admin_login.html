@@ -273,7 +273,7 @@
                 const data = await res.json();
                 adminExists = !!data.adminExists;
 
-                if (!adminExists) {
+                if (!adminExists && !data.envAdminConfigured) {
                     signupTabText.textContent = 'Initial Setup';
                     showAlert('First-time setup detected: No administrator accounts exist yet. Please configure the primary administrator account.', 'info');
                     switchTab('signup');
@@ -281,6 +281,9 @@
                 } else {
                     signupTabText.textContent = 'Setup Admin';
                     if (masterKeyGroup) masterKeyGroup.style.display = 'block';
+                    if (data.envAdminConfigured) {
+                        showAlert('Environment admin credentials are active. Sign in with the ADMIN_EMAIL and ADMIN_PASSWORD configured in .env.', 'info');
+                    }
                 }
             } catch (err) {
                 console.error('Error checking setup status:', err);
