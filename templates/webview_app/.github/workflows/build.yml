@@ -215,7 +215,7 @@ jobs:
 
   build-macos:
     name: Build macOS Application (.dmg)
-    runs-on: macos-14
+    runs-on: macos-latest
     if: "contains(github.ref_name, 'macos') || github.ref_name == 'main'"
     timeout-minutes: 25
 
@@ -379,7 +379,7 @@ jobs:
 
   build-ios:
     name: Build iOS Application
-    runs-on: macos-14
+    runs-on: macos-latest
     if: "contains(github.ref_name, 'ios') || github.ref_name == 'main'"
     timeout-minutes: 30
 
