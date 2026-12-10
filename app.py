@@ -2103,7 +2103,7 @@ def build_via_github_actions(build_id, project_dir, build_dir, config, target_pl
     """Trigger GitHub Actions cloud build and download the resulting APK or Windows Zip"""
     github_token = os.getenv('GITHUB_TOKEN')
     github_owner = os.getenv('GITHUB_OWNER', 'ieenterprises')
-    github_repo = os.getenv('GITHUB_REPO', 'iewebnative-builds')
+    github_repo = os.getenv('GITHUB_REPO', 'ieWebNative')
 
     if not github_token:
         raise RuntimeError("GitHub Token is not configured in .env for cloud builds.")
@@ -2203,7 +2203,11 @@ def build_via_github_actions(build_id, project_dir, build_dir, config, target_pl
     subprocess.run(['git', 'remote', 'add', 'origin', remote_url], cwd=project_dir, check=True, capture_output=True)
 
     check_build_cancelled(build_id)
-    push_res = subprocess.run(['git', '-c', 'credential.helper=', 'push', '-u', 'origin', branch_name, '--force'], cwd=project_dir, capture_output=True, text=True)
+    git_push_cmd = ['git', '-c', 'credential.helper=']
+    if platform.system() == 'Windows':
+        git_push_cmd.extend(['-c', 'http.sslBackend=openssl'])
+    git_push_cmd.extend(['push', '-u', 'origin', branch_name, '--force'])
+    push_res = subprocess.run(git_push_cmd, cwd=project_dir, capture_output=True, text=True)
     if push_res.returncode != 0:
         raise RuntimeError(f"Failed to push build branch to remote: {push_res.stderr}")
 
@@ -7684,7 +7688,7 @@ def cancel_build(build_id):
     run_id = b.get('github_run_id')
     github_token = os.getenv('GITHUB_TOKEN')
     github_owner = os.getenv('GITHUB_OWNER', 'ieenterprises')
-    github_repo = os.getenv('GITHUB_REPO', 'iewebnative-builds')
+    github_repo = os.getenv('GITHUB_REPO', 'ieWebNative')
 
     if run_id and github_token:
         try:
@@ -7849,7 +7853,7 @@ def download_build(build_id, platform):
     try:
         github_token = os.getenv('GITHUB_TOKEN')
         github_owner = os.getenv('GITHUB_OWNER', 'ieenterprises')
-        github_repo = os.getenv('GITHUB_REPO', 'iewebnative-builds')
+        github_repo = os.getenv('GITHUB_REPO', 'ieWebNative')
         headers = {'Accept': 'application/vnd.github.v3+json'}
         if github_token:
             headers['Authorization'] = f'Bearer {github_token}'

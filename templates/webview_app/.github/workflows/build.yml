@@ -3,7 +3,6 @@ name: Build App
 on:
   push:
     branches:
-      - main
       - 'build-*'
   workflow_dispatch:
     inputs:
