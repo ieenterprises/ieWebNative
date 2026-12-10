@@ -6,6 +6,19 @@ on:
       - main
       - 'build-*'
   workflow_dispatch:
+    inputs:
+      platform:
+        description: 'Target platform to build (manual dispatch)'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - android
+          - windows
+          - linux
+          - macos
+          - ios
 
 permissions:
   contents: write
@@ -216,7 +229,7 @@ jobs:
   build-macos:
     name: Build macOS Application (.dmg)
     runs-on: macos-latest
-    if: "contains(github.ref_name, 'macos') || github.ref_name == 'main'"
+    if: "contains(github.ref_name, 'macos') || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'macos' || inputs.platform == 'all'))"
     timeout-minutes: 25
 
     steps:
@@ -380,7 +393,7 @@ jobs:
   build-ios:
     name: Build iOS Application
     runs-on: macos-latest
-    if: "contains(github.ref_name, 'ios') || github.ref_name == 'main'"
+    if: "contains(github.ref_name, 'ios') || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'ios' || inputs.platform == 'all'))"
     timeout-minutes: 30
 
     steps:
