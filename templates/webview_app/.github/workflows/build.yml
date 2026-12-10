@@ -334,7 +334,9 @@ jobs:
           fi
 
       - name: Build Linux Application
-        run: flutter build linux --release
+        run: |
+          find "${HOME}/.pub-cache" linux -name "json.hpp" -path "*flutter_secure_storage_linux*" -exec sed -i 's/operator "" _json/operator ""_json/g' {} + 2>/dev/null || true
+          flutter build linux --release
 
       - name: Package Linux Application
         run: |
