@@ -19,7 +19,6 @@ Convert any website into a native application for iOS, Android, macOS, Windows, 
   - [WebView Configuration Options](#webview-configuration-options)
 - [Project Structure](#project-structure)
 - [API Reference](#api-reference)
-- [Demo Video](#demo-video)
 - [Screenshots](#screenshots)
 - [TODO](#todo)
 - [Contributing](#contributing)
@@ -33,11 +32,6 @@ Convert any website into a native application for iOS, Android, macOS, Windows, 
 ieWebNative is a powerful tool that transforms websites into native applications using Flutter's WebView capabilities. It provides a modern web interface for configuring app settings and building platform-specific executables without writing any code.
 
 ---
-
-## Demo Video
-
-
-https://github.com/user-attachments/assets/7bbd267e-6391-4d23-b0f1-55d98281cf0a
 
 ## Screenshots
 
@@ -163,7 +157,7 @@ Before using ieWebNative, ensure you have the following installed:
 1.Clone the repository:
 
 ```bash
-git clone https://github.com/user/ieWebNative.git
+git clone https://github.com/ieenterprises/ieWebNative.git
 cd ieWebNative
 ```
 
