@@ -840,13 +840,16 @@
         function renderProjectBuildsChips(project) {
             const builds = project.builds || {};
             const platformMeta = {
-                'android': { label: 'APK', icon: 'fa-brands fa-android', class: 'chip-android', title: 'Android APK' },
+                'android': { label: 'APK', icon: 'fa-brands fa-android', class: 'chip-android', title: 'Android APK (.apk)' },
                 'android_aab': { label: 'AAB', icon: 'fa-brands fa-google-play', class: 'chip-aab', title: 'Google Play Bundle (.aab)' },
-                'ios': { label: 'iOS', icon: 'fa-brands fa-apple', class: 'chip-ios', title: 'iOS Application (.ipa)' },
+                'ios': { label: 'iOS .ipa', icon: 'fa-brands fa-apple', class: 'chip-ios', title: 'iOS Application (.ipa)' },
                 'ios_xcode': { label: 'Xcode', icon: 'fa-brands fa-apple', class: 'chip-ios', title: 'Xcode Project (.zip)' },
-                'windows': { label: 'Windows', icon: 'fa-brands fa-windows', class: 'chip-windows', title: 'Windows Executable (.zip)' },
-                'macos': { label: 'macOS', icon: 'fa-solid fa-desktop', class: 'chip-macos', title: 'macOS (.dmg / .zip)' },
-                'linux': { label: 'Linux', icon: 'fa-brands fa-linux', class: 'chip-linux', title: 'Linux Application (.tar.gz)' }
+                'windows': { label: 'Win .exe', icon: 'fa-brands fa-windows', class: 'chip-windows', title: 'Windows Setup Installer (.exe)' },
+                'windows_zip': { label: 'Win .zip', icon: 'fa-brands fa-windows', class: 'chip-windows', title: 'Windows Portable Bundle (.zip)' },
+                'macos': { label: 'macOS .dmg', icon: 'fa-solid fa-desktop', class: 'chip-macos', title: 'macOS Installer (.dmg)' },
+                'macos_zip': { label: 'macOS .zip', icon: 'fa-solid fa-desktop', class: 'chip-macos', title: 'macOS App Bundle (.zip)' },
+                'linux': { label: 'Linux .tar.gz', icon: 'fa-brands fa-linux', class: 'chip-linux', title: 'Linux Tarball (.tar.gz)' },
+                'linux_zip': { label: 'Linux .zip', icon: 'fa-brands fa-linux', class: 'chip-linux', title: 'Linux Portable Bundle (.zip)' }
             };
 
             const builtPlatforms = Object.keys(builds).filter(plat => {

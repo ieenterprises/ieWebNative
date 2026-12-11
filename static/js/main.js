@@ -553,6 +553,241 @@ document.addEventListener('DOMContentLoaded', function() {
         });
     }
 
+    const PLATFORM_DELIVERABLES_CATALOG = {
+        'android': {
+            title: 'Android Build Deliverables',
+            options: [
+                {
+                    id: 'android_apk',
+                    label: 'Android Package (.apk)',
+                    badge: 'Recommended',
+                    desc: 'Direct-install Android application binary ready for phones, tablets, and direct distribution.',
+                    defaultChecked: true
+                },
+                {
+                    id: 'android_aab',
+                    label: 'Google Play App Bundle (.aab)',
+                    badge: 'Play Store',
+                    desc: 'Official Android App Bundle format required for uploading releases to Google Play Console.',
+                    defaultChecked: false
+                }
+            ]
+        },
+        'android_aab': {
+            title: 'Android App Bundle Deliverables',
+            options: [
+                {
+                    id: 'android_aab',
+                    label: 'Google Play App Bundle (.aab)',
+                    badge: 'Play Store',
+                    desc: 'Official Android App Bundle format required for uploading releases to Google Play Console.',
+                    defaultChecked: true
+                },
+                {
+                    id: 'android_apk',
+                    label: 'Android Package (.apk)',
+                    badge: 'Direct Install',
+                    desc: 'Companion installable APK binary for direct testing on Android devices.',
+                    defaultChecked: false
+                }
+            ]
+        },
+        'ios': {
+            title: 'Apple iOS Build Deliverables',
+            options: [
+                {
+                    id: 'ios_ipa',
+                    label: 'iOS App Package (.ipa)',
+                    badge: 'Native Binary',
+                    desc: 'Compiled iOS .ipa binary for App Store Connect, TestFlight, or device sideloading.',
+                    defaultChecked: true
+                },
+                {
+                    id: 'ios_xcode',
+                    label: 'Xcode Source Project (xcode-project.zip)',
+                    badge: 'Xcode / Mac',
+                    desc: 'Configured iOS Xcode workspace archive ready to open, sign, or archive in Xcode.',
+                    defaultChecked: false
+                }
+            ]
+        },
+        'macos': {
+            title: 'macOS Desktop Build Deliverables',
+            options: [
+                {
+                    id: 'macos_dmg',
+                    label: 'macOS Disk Image Installer (.dmg)',
+                    badge: 'Recommended',
+                    desc: 'Compressed Apple Disk Image (.dmg) installer ready to mount and install on macOS.',
+                    defaultChecked: true
+                },
+                {
+                    id: 'macos_zip',
+                    label: 'macOS Portable App Bundle (.zip)',
+                    badge: 'Archive',
+                    desc: 'Zipped macOS .app bundle archive for direct extraction.',
+                    defaultChecked: false
+                }
+            ]
+        },
+        'windows': {
+            title: 'Windows Desktop Build Deliverables',
+            options: [
+                {
+                    id: 'windows_exe',
+                    label: 'Windows Desktop Setup Installer (.exe)',
+                    badge: 'Click-to-Install',
+                    desc: 'Standalone single-file Windows .exe installer with Desktop & Start Menu shortcuts and Uninstaller.',
+                    defaultChecked: true
+                },
+                {
+                    id: 'windows_zip',
+                    label: 'Windows Portable Bundle (.zip)',
+                    badge: 'Portable',
+                    desc: 'Zipped Windows executable and WebView2 runtime bundle — extract anywhere and run.',
+                    defaultChecked: false
+                }
+            ]
+        },
+        'linux': {
+            title: 'Linux Desktop Build Deliverables',
+            options: [
+                {
+                    id: 'linux_targz',
+                    label: 'Linux Tarball Package (.tar.gz)',
+                    badge: 'Recommended',
+                    desc: 'Native Linux x64 release archive preserving Unix executable file permissions.',
+                    defaultChecked: true
+                },
+                {
+                    id: 'linux_zip',
+                    label: 'Linux Portable Archive (.zip)',
+                    badge: 'ZIP Bundle',
+                    desc: 'Standard ZIP archive containing the compiled Linux desktop application bundle.',
+                    defaultChecked: false
+                }
+            ]
+        }
+    };
+
+    function openPreBuildDeliverablesModal(selectedPlatform, summaryInfo) {
+        return new Promise((resolve) => {
+            const modal = document.getElementById('pre-build-deliverables-modal');
+            const titleEl = document.getElementById('prebuild-modal-title');
+            const summaryEl = document.getElementById('prebuild-app-summary');
+            const listEl = document.getElementById('prebuild-options-list');
+            const hintEl = document.getElementById('prebuild-validation-hint');
+            const confirmBtn = document.getElementById('confirm-prebuild-btn');
+            const cancelBtn = document.getElementById('cancel-prebuild-btn');
+            const closeBtn = document.getElementById('close-prebuild-modal');
+
+            const catalog = PLATFORM_DELIVERABLES_CATALOG[selectedPlatform];
+            if (!modal || !catalog) {
+                const fallback = catalog ? catalog.options.filter(o => o.defaultChecked).map(o => o.id) : [];
+                return resolve(fallback);
+            }
+
+            titleEl.textContent = catalog.title;
+
+            const escapeHtml = (str) => String(str || '').replace(/[&<>"']/g, (ch) => ({
+                '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+            }[ch]));
+
+            const featBadges = (summaryInfo.features || []).map(f =>
+                `<span style="display:inline-block;padding:2px 8px;border-radius:999px;background:rgba(2,164,203,0.1);color:#0369a1;font-size:0.73rem;font-weight:600;">${escapeHtml(f)}</span>`
+            ).join(' ');
+
+            summaryEl.innerHTML = `
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px;">
+                    <strong style="font-size:0.92rem;color:var(--text-primary);">${escapeHtml(summaryInfo.appName)} <span style="font-weight:500;color:var(--text-secondary);">v${escapeHtml(summaryInfo.appVersion)} (${escapeHtml(summaryInfo.buildNumber)})</span></strong>
+                    <span style="font-size:0.76rem;color:var(--text-secondary);font-family:monospace;">${escapeHtml(summaryInfo.packageName)}</span>
+                </div>
+                <div style="font-size:0.79rem;color:var(--text-secondary);margin-bottom:${featBadges ? '8px' : '0'};word-break:break-all;">
+                    URL: <span style="color:var(--text-primary);font-weight:500;">${escapeHtml(summaryInfo.webUrl)}</span>
+                </div>
+                ${featBadges ? `<div style="display:flex;flex-wrap:wrap;gap:5px;">${featBadges}</div>` : ''}
+            `;
+
+            listEl.innerHTML = '';
+            catalog.options.forEach((opt) => {
+                const card = document.createElement('label');
+                card.style.cssText = 'display:flex;align-items:flex-start;gap:12px;padding:13px 14px;border-radius:12px;border:1.5px solid var(--border-primary, #e2e8f0);background:var(--bg-primary, #ffffff);cursor:pointer;transition:all 0.18s ease;';
+                const isChecked = !!opt.defaultChecked;
+                if (isChecked) {
+                    card.style.borderColor = '#02a4cb';
+                    card.style.background = 'rgba(2, 164, 203, 0.04)';
+                }
+
+                card.innerHTML = `
+                    <input type="checkbox" class="prebuild-deliverable-cb" value="${escapeHtml(opt.id)}" ${isChecked ? 'checked' : ''} style="margin-top:3px;width:18px;height:18px;accent-color:#02a4cb;cursor:pointer;flex-shrink:0;">
+                    <div style="flex:1;min-width:0;">
+                        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:3px;">
+                            <span style="font-size:0.91rem;font-weight:700;color:var(--text-primary);">${escapeHtml(opt.label)}</span>
+                            <span style="font-size:0.7rem;font-weight:700;padding:2px 7px;border-radius:6px;background:rgba(2,164,203,0.12);color:#0284c7;">${escapeHtml(opt.badge)}</span>
+                        </div>
+                        <div style="font-size:0.8rem;color:var(--text-secondary);line-height:1.45;">${escapeHtml(opt.desc)}</div>
+                    </div>
+                `;
+                listEl.appendChild(card);
+            });
+
+            const updateSelectionState = () => {
+                const cbs = listEl.querySelectorAll('.prebuild-deliverable-cb');
+                let checkedCount = 0;
+                cbs.forEach((cb) => {
+                    const parentCard = cb.closest('label');
+                    if (cb.checked) {
+                        checkedCount++;
+                        if (parentCard) {
+                            parentCard.style.borderColor = '#02a4cb';
+                            parentCard.style.background = 'rgba(2, 164, 203, 0.04)';
+                        }
+                    } else if (parentCard) {
+                        parentCard.style.borderColor = 'var(--border-primary, #e2e8f0)';
+                        parentCard.style.background = 'var(--bg-primary, #ffffff)';
+                    }
+                });
+                if (checkedCount === 0) {
+                    hintEl.style.display = 'block';
+                    confirmBtn.disabled = true;
+                    confirmBtn.style.opacity = '0.55';
+                } else {
+                    hintEl.style.display = 'none';
+                    confirmBtn.disabled = false;
+                    confirmBtn.style.opacity = '1';
+                }
+            };
+
+            listEl.onchange = updateSelectionState;
+            updateSelectionState();
+
+            const cleanupAndResolve = (val) => {
+                modal.style.display = 'none';
+                confirmBtn.onclick = null;
+                cancelBtn.onclick = null;
+                closeBtn.onclick = null;
+                modal.onclick = null;
+                resolve(val);
+            };
+
+            confirmBtn.onclick = () => {
+                const chosen = Array.from(listEl.querySelectorAll('.prebuild-deliverable-cb:checked')).map(cb => cb.value);
+                if (chosen.length === 0) {
+                    updateSelectionState();
+                    return;
+                }
+                cleanupAndResolve(chosen);
+            };
+            cancelBtn.onclick = () => cleanupAndResolve(null);
+            closeBtn.onclick = () => cleanupAndResolve(null);
+            modal.onclick = (ev) => {
+                if (ev.target === modal) cleanupAndResolve(null);
+            };
+
+            modal.style.display = 'flex';
+        });
+    }
+
     // Handle form submission
     form.addEventListener('submit', async function(e) {
         e.preventDefault();
@@ -585,6 +820,38 @@ document.addEventListener('DOMContentLoaded', function() {
             }
         }
 
+        // Collect included capabilities summary & show Pre-Build Deliverables Modal
+        const rawAppName = (document.getElementById('app-name')?.value || '').trim();
+        const rawWebUrl = normalizeUrl((document.getElementById('web-url')?.value || '').trim());
+        const rawPackageName = (document.getElementById('package-name')?.value || '').trim();
+        const rawAppVersion = (document.getElementById('app-version')?.value || '1.0.0').trim();
+        const rawBuildNumber = (document.getElementById('build-number')?.value || '1').trim();
+
+        const enabledFeaturesList = [];
+        if (document.getElementById('enable-javascript')?.checked) enabledFeaturesList.push('JavaScript');
+        if (document.getElementById('enable-dom-storage')?.checked) enabledFeaturesList.push('DOM Storage');
+        if (document.getElementById('enable-cache')?.checked) enabledFeaturesList.push('Offline Cache');
+        if (document.getElementById('enable-camera')?.checked) enabledFeaturesList.push('Camera');
+        if (document.getElementById('enable-microphone')?.checked) enabledFeaturesList.push('Microphone');
+        if (document.getElementById('enable-geolocation')?.checked) enabledFeaturesList.push('Geolocation');
+        if (document.getElementById('enable-file-access')?.checked) enabledFeaturesList.push('File Upload/Download');
+        if (document.getElementById('enable-biometrics')?.checked) enabledFeaturesList.push('Biometrics');
+        if (document.getElementById('enable-splash-screen')?.checked) enabledFeaturesList.push('Splash Screen');
+        if (document.getElementById('enable-error-page')?.checked) enabledFeaturesList.push('Offline Error Screen');
+
+        const selectedOutputs = await openPreBuildDeliverablesModal(selectedPlatform, {
+            appName: rawAppName || 'My App',
+            webUrl: rawWebUrl,
+            packageName: rawPackageName,
+            appVersion: rawAppVersion,
+            buildNumber: rawBuildNumber,
+            features: enabledFeaturesList
+        });
+
+        if (!selectedOutputs || selectedOutputs.length === 0) {
+            return;
+        }
+
         // Collect form data
         const formData = {
             app_name: document.getElementById('app-name').value,
@@ -594,6 +861,7 @@ document.addEventListener('DOMContentLoaded', function() {
             package_name: document.getElementById('package-name').value,
             web_url: normalizeUrl(document.getElementById('web-url').value),
             platforms: [selectedPlatform],
+            selected_outputs: selectedOutputs,
             // WebView feature options from hidden checkboxes
             allow_zoom: document.getElementById('allow-zoom').checked,
             enable_javascript: document.getElementById('enable-javascript').checked,
@@ -991,13 +1259,16 @@ document.addEventListener('DOMContentLoaded', function() {
 
         const getPlatformDisplayName = (plat) => {
             const names = {
-                'android': 'Android APK',
-                'android_aab': 'Android (.aab)',
-                'ios': 'iOS (.ipa)',
-                'ios_xcode': 'Xcode Project (TestFlight)',
-                'windows': 'Windows (.zip)',
-                'macos': 'macOS (.dmg)',
-                'linux': 'Linux (.tar.gz)'
+                'android': 'Android APK (.apk)',
+                'android_aab': 'Android Bundle (.aab)',
+                'ios': 'iOS App (.ipa)',
+                'ios_xcode': 'Xcode Project (.zip)',
+                'windows': 'Windows Installer (.exe)',
+                'windows_zip': 'Windows Portable (.zip)',
+                'macos': 'macOS Installer (.dmg)',
+                'macos_zip': 'macOS App Bundle (.zip)',
+                'linux': 'Linux Tarball (.tar.gz)',
+                'linux_zip': 'Linux Bundle (.zip)'
             };
             return names[plat] || plat.toUpperCase();
         };

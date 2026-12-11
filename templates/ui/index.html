@@ -1888,6 +1888,61 @@
         }
     </script>
 
+    <!-- Pre-Build Deliverables Selection Modal -->
+    <div class="modal-overlay" id="pre-build-deliverables-modal" style="display: none; z-index: 10050;">
+        <div class="modal" style="max-width: 540px; width: 94%; border-radius: 16px; overflow: hidden;">
+            <div class="modal-header" style="padding: 18px 22px; border-bottom: 1px solid var(--border-primary);">
+                <h3 style="display: flex; align-items: center; gap: 10px; margin: 0; font-size: 1.1rem; font-weight: 700; color: var(--text-primary);">
+                    <span style="width: 32px; height: 32px; border-radius: 9px; background: rgba(2, 164, 203, 0.12); color: #02a4cb; display: inline-flex; align-items: center; justify-content: center;">
+                        <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                            <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+                        </svg>
+                    </span>
+                    <span id="prebuild-modal-title">Confirm Build Deliverables</span>
+                </h3>
+                <button type="button" class="modal-close" id="close-prebuild-modal" title="Close">
+                    <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                        <line x1="18" y1="6" x2="6" y2="18"/>
+                        <line x1="6" y1="6" x2="18" y2="18"/>
+                    </svg>
+                </button>
+            </div>
+            <div class="modal-body" style="padding: 18px 22px; max-height: 70vh; overflow-y: auto;">
+                <!-- App & Features Summary -->
+                <div id="prebuild-app-summary" style="background: var(--bg-secondary, #f8fafc); border: 1px solid var(--border-primary, #e2e8f0); border-radius: 12px; padding: 12px 14px; margin-bottom: 16px; font-size: 0.84rem;">
+                </div>
+
+                <div style="margin-bottom: 10px;">
+                    <div style="font-size: 0.88rem; font-weight: 700; color: var(--text-primary); margin-bottom: 4px;">
+                        Choose Output Package(s) to Build
+                    </div>
+                    <div style="font-size: 0.8rem; color: var(--text-secondary);">
+                        Select one or both deliverables below. Only your checked item(s) will be compiled and packaged.
+                    </div>
+                </div>
+
+                <!-- Dynamic Checkboxes Container -->
+                <div id="prebuild-options-list" style="display: flex; flex-direction: column; gap: 10px;">
+                </div>
+
+                <div id="prebuild-validation-hint" style="display: none; margin-top: 10px; font-size: 0.8rem; font-weight: 600; color: #ef4444;">
+                    Please select at least one output package to build.
+                </div>
+            </div>
+            <div class="modal-footer" style="padding: 14px 22px; border-top: 1px solid var(--border-primary); display: flex; justify-content: flex-end; gap: 10px;">
+                <button type="button" class="btn btn-secondary" id="cancel-prebuild-btn" style="padding: 9px 16px; border-radius: 10px; font-weight: 600; cursor: pointer; border: 1px solid var(--border-primary); background: var(--bg-secondary); color: var(--text-primary);">
+                    Back to Editor
+                </button>
+                <button type="button" class="build-button" id="confirm-prebuild-btn" style="padding: 9px 20px; border-radius: 10px; font-weight: 700; cursor: pointer;">
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                        <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>
+                    </svg>
+                    <span>Confirm &amp; Start Build</span>
+                </button>
+            </div>
+        </div>
+    </div>
+
     <!-- Custom In-App Cancel Build Confirmation Modal -->
     <div class="modal-overlay" id="builder-cancel-build-modal" style="display: none;">
         <div class="modal modal-small">

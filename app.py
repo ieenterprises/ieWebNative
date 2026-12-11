@@ -2099,12 +2099,45 @@ def rename_app(project_dir, app_name, package_name):
         print(f"Rename error: {e}")
         return False
 
+def _resolve_selected_outputs(target_platform, config=None):
+    """Return normalized list of deliverable IDs requested for this build."""
+    cfg = config or {}
+    raw_sel = cfg.get('selected_outputs')
+    if isinstance(raw_sel, list) and len(raw_sel) > 0:
+        cleaned = [str(x).strip() for x in raw_sel if str(x).strip()]
+        if cleaned:
+            return cleaned
+    defaults = {
+        'android': ['android_apk'],
+        'android_aab': ['android_aab'],
+        'ios': ['ios_ipa'],
+        'macos': ['macos_dmg'],
+        'windows': ['windows_exe'],
+        'linux': ['linux_targz'],
+    }
+    return list(defaults.get(target_platform, ['android_apk']))
+
+
 def _prune_workflow_to_single_platform(project_dir, target_platform, config=None):
     """
-    Rewrites project_dir/.github/workflows/build.yml so it ONLY contains the single
-    requested platform job (1/1 check in GitHub Actions, zero skipped jobs) and avoids
-    building both APK and AAB unless needed.
+    Writes build_deliverables.json and rewrites project_dir/.github/workflows/build.yml
+    so it ONLY contains the single requested platform job (1/1 check in GitHub Actions,
+    zero skipped jobs) and only builds the selected deliverable(s).
     """
+    cfg = config or {}
+    selected_outs = _resolve_selected_outputs(target_platform, cfg)
+    try:
+        deliv_meta_path = os.path.join(project_dir, 'build_deliverables.json')
+        with open(deliv_meta_path, 'w', encoding='utf-8') as df:
+            json.dump({
+                'selected_outputs': selected_outs,
+                'app_name': cfg.get('app_name', 'ieWebNative App'),
+                'app_version': cfg.get('app_version', '1.0.0'),
+                'package_name': cfg.get('package_name', '')
+            }, df, indent=2)
+    except Exception as me:
+        logger.warning(f"Could not write build_deliverables.json: {me}")
+
     wf_path = os.path.join(project_dir, '.github', 'workflows', 'build.yml')
     if not os.path.exists(wf_path):
         return
@@ -2145,31 +2178,42 @@ def _prune_workflow_to_single_platform(project_dir, target_platform, config=None
         # Remove job-level "    if: ..." line so the single job runs unconditionally
         kept_block = re.sub(r'(?m)^    if:.*\n', '', kept_block, count=1)
 
-        cfg = config or {}
-        if target_platform == 'android' and not cfg.get('enable_google_play_publish'):
-            kept_block = kept_block.replace(
-                '    name: Build Android (APK & AAB)',
-                '    name: Build Android APK'
-            )
-            kept_block = re.sub(
-                r'\n      - name: Build Android App Bundle \(AAB\)\n        id: build_aab\n        run: [^\n]+',
-                '',
-                kept_block
-            )
-        elif target_platform == 'android_aab':
-            kept_block = kept_block.replace(
-                '    name: Build Android (APK & AAB)',
-                '    name: Build Android App Bundle (.aab)'
-            )
-            kept_block = re.sub(
-                r'\n      - name: Build Android APK\n        id: build_apk\n        run: [^\n]+',
-                '',
-                kept_block
-            )
-            kept_block = kept_block.replace(
-                'run: flutter build appbundle --release --no-pub || true',
-                'run: flutter build appbundle --release --no-pub'
-            )
+        if target_platform in ('android', 'android_aab'):
+            want_apk = 'android_apk' in selected_outs
+            want_aab = ('android_aab' in selected_outs) or bool(cfg.get('enable_google_play_publish'))
+            if not want_apk and not want_aab:
+                want_apk = (target_platform == 'android')
+                want_aab = (target_platform == 'android_aab')
+
+            if want_apk and not want_aab:
+                kept_block = kept_block.replace(
+                    '    name: Build Android (APK & AAB)',
+                    '    name: Build Android APK'
+                )
+                kept_block = re.sub(
+                    r'\n      - name: Build Android App Bundle \(AAB\)\n        id: build_aab\n        run: [^\n]+',
+                    '',
+                    kept_block
+                )
+            elif want_aab and not want_apk:
+                kept_block = kept_block.replace(
+                    '    name: Build Android (APK & AAB)',
+                    '    name: Build Android App Bundle (.aab)'
+                )
+                kept_block = re.sub(
+                    r'\n      - name: Build Android APK\n        id: build_apk\n        run: [^\n]+',
+                    '',
+                    kept_block
+                )
+                kept_block = kept_block.replace(
+                    'run: flutter build appbundle --release --no-pub || true',
+                    'run: flutter build appbundle --release --no-pub'
+                )
+            else:
+                kept_block = kept_block.replace(
+                    'run: flutter build appbundle --release --no-pub || true',
+                    'run: flutter build appbundle --release --no-pub'
+                )
 
         pruned = f"{header}\njobs:\n{kept_block.rstrip()}\n"
         with open(wf_path, 'w', encoding='utf-8') as f:
@@ -2435,21 +2479,32 @@ def build_via_github_actions(build_id, project_dir, build_dir, config, target_pl
 
     output_dir = os.path.join(build_dir, 'outputs')
     os.makedirs(output_dir, exist_ok=True)
-    if target_platform == 'windows':
-        final_output_path = os.path.join(output_dir, f"{config['app_name']}_windows.zip")
-    elif target_platform == 'ios':
-        final_output_path = os.path.join(output_dir, f"{config['app_name']}.ipa")
-        xcode_output_path = os.path.join(output_dir, f"{config['app_name']}_xcode_project.zip")
-    elif target_platform == 'macos':
-        final_output_path = os.path.join(output_dir, f"{config['app_name']}_macos.dmg")
-    elif target_platform == 'linux':
-        final_output_path = os.path.join(output_dir, f"{config['app_name']}_linux.tar.gz")
-    elif target_platform == 'android_aab':
-        final_output_path = os.path.join(output_dir, f"{config['app_name']}.aab")
-    else:
-        final_output_path = os.path.join(output_dir, f"{config['app_name']}.apk")
+    selected_outs = _resolve_selected_outputs(target_platform, config)
+    app_base = config['app_name']
 
+    deliverable_specs = {
+        'android_apk': ('android', os.path.join(output_dir, f"{app_base}.apk"), lambda n: n.endswith('.apk')),
+        'android_aab': ('android_aab', os.path.join(output_dir, f"{app_base}.aab"), lambda n: n.endswith('.aab')),
+        'ios_ipa': ('ios', os.path.join(output_dir, f"{app_base}.ipa"), lambda n: n.endswith('.ipa')),
+        'ios_xcode': ('ios_xcode', os.path.join(output_dir, f"{app_base}_xcode_project.zip"), lambda n: 'xcode' in n and n.endswith('.zip')),
+        'windows_exe': ('windows', os.path.join(output_dir, f"{app_base}_Setup.exe"), lambda n: n.endswith('.exe')),
+        'windows_zip': ('windows_zip', os.path.join(output_dir, f"{app_base}_windows.zip"), lambda n: n.endswith('.zip')),
+        'macos_dmg': ('macos', os.path.join(output_dir, f"{app_base}_macos.dmg"), lambda n: n.endswith('.dmg')),
+        'macos_zip': ('macos_zip', os.path.join(output_dir, f"{app_base}_macos.zip"), lambda n: n.endswith('.zip')),
+        'linux_targz': ('linux', os.path.join(output_dir, f"{app_base}_linux.tar.gz"), lambda n: n.endswith('.tar.gz')),
+        'linux_zip': ('linux_zip', os.path.join(output_dir, f"{app_base}_linux.zip"), lambda n: n.endswith('.zip')),
+    }
+
+    wanted_specs = [deliverable_specs[d] for d in selected_outs if d in deliverable_specs]
+    if not wanted_specs:
+        # Safe fallback
+        wanted_specs = [deliverable_specs['android_apk']]
+
+    final_output_path = wanted_specs[0][1]
+    xcode_output_path = os.path.join(output_dir, f"{app_base}_xcode_project.zip")
+    downloaded_outputs = {}
     downloaded = False
+
     # Method 1: Check GitHub Releases
     try:
         r_rel = requests.get(
@@ -2465,68 +2520,26 @@ def build_via_github_actions(build_id, project_dir, build_dir, config, target_pl
                         rel.get('assets', []),
                         key=lambda a: 0 if a.get('name', '').lower().endswith(('.dmg', '.ipa', '.apk', '.aab', '.exe', '.tar.gz')) else 1
                     )
-                    for asset in rel_assets:
-                        name_lower = asset['name'].lower()
-                        match = False
-                        if target_platform == 'windows':
-                            match = name_lower.endswith('.zip') or 'windows' in name_lower
-                        elif target_platform == 'macos':
-                            match = name_lower.endswith('.dmg') or 'macos' in name_lower
-                            if name_lower.endswith('.zip') and not name_lower.endswith('.dmg'):
-                                final_output_path = os.path.join(output_dir, f"{config['app_name']}_macos.zip")
-                        elif target_platform == 'linux':
-                            match = name_lower.endswith('.tar.gz') or 'linux' in name_lower
-                            if name_lower.endswith('.zip'):
-                                final_output_path = os.path.join(output_dir, f"{config['app_name']}_linux.zip")
-                        elif target_platform == 'ios':
-                            match = name_lower.endswith('.ipa')
-                            # Also check for companion Xcode project zip
-                            if 'xcode' in name_lower and name_lower.endswith('.zip'):
+                    for out_key, dest_path, matcher in wanted_specs:
+                        for asset in rel_assets:
+                            name_lower = asset['name'].lower()
+                            if matcher(name_lower):
+                                download_url = asset['browser_download_url']
                                 if build_id in build_progress:
-                                    build_progress[build_id].setdefault('github_download_urls', {})['ios_xcode'] = asset['browser_download_url']
-                                try:
-                                    with requests.get(asset['browser_download_url'], stream=True, timeout=120) as r_xc:
-                                        r_xc.raise_for_status()
-                                        with open(xcode_output_path, 'wb') as f_xc:
-                                            for chunk in r_xc.iter_content(chunk_size=65536):
-                                                if chunk:
-                                                    f_xc.write(chunk)
-                                    logger.info(f"Downloaded companion Xcode project: {xcode_output_path}")
-                                except Exception as xce:
-                                    logger.warning(f"Could not download Xcode project release asset: {xce}")
-                        elif target_platform == 'android_aab':
-                            match = name_lower.endswith('.aab')
-                        else:
-                            match = name_lower.endswith('.apk')
-                            if name_lower.endswith('.aab'):
-                                if build_id in build_progress:
-                                    build_progress[build_id].setdefault('github_download_urls', {})['android_aab'] = asset['browser_download_url']
-                                try:
-                                    aab_path = os.path.join(output_dir, f"{config['app_name']}.aab")
-                                    with requests.get(asset['browser_download_url'], stream=True, timeout=120) as r_aab:
-                                        r_aab.raise_for_status()
-                                        with open(aab_path, 'wb') as f_aab:
-                                            for chunk in r_aab.iter_content(chunk_size=65536):
-                                                if chunk:
-                                                    f_aab.write(chunk)
-                                    logger.info(f"Downloaded companion AAB: {aab_path}")
-                                except Exception as aabe:
-                                    logger.warning(f"Could not download AAB release asset: {aabe}")
-
-                        if match:
-                            download_url = asset['browser_download_url']
-                            if build_id in build_progress:
-                                build_progress[build_id].setdefault('github_download_urls', {})[target_platform] = download_url
-                            with requests.get(download_url, stream=True, timeout=120) as r_file:
-                                r_file.raise_for_status()
-                                with open(final_output_path, 'wb') as f_out:
-                                    for chunk in r_file.iter_content(chunk_size=65536):
-                                        if chunk:
-                                            f_out.write(chunk)
-                            downloaded = True
-                            if target_platform != 'ios' and target_platform != 'android':
+                                    build_progress[build_id].setdefault('github_download_urls', {})[out_key] = download_url
+                                with requests.get(download_url, stream=True, timeout=120) as r_file:
+                                    r_file.raise_for_status()
+                                    with open(dest_path, 'wb') as f_out:
+                                        for chunk in r_file.iter_content(chunk_size=65536):
+                                            if chunk:
+                                                f_out.write(chunk)
+                                downloaded_outputs[out_key] = dest_path
                                 break
-                    if downloaded:
+                    if downloaded_outputs:
+                        downloaded = True
+                        final_output_path = next(iter(downloaded_outputs.values()))
+                        if build_id in build_progress:
+                            build_progress[build_id]['downloaded_outputs'] = dict(downloaded_outputs)
                         break
     except Exception as e:
         logger.warning(f"Could not download release asset: {e}")
@@ -3373,25 +3386,29 @@ def run_build(build_id, config):
                 check_build_cancelled(build_id)
                 logger.info(f"Routing build {build_id} to GitHub Actions Cloud Builder for {target_platform}.")
                 cloud_output_path = build_via_github_actions(build_id, project_dir, build_dir, config, target_platform=target_platform)
-                outputs = {}
-                if is_windows:
-                    outputs['windows'] = cloud_output_path
-                if is_macos_target:
-                    outputs['macos'] = cloud_output_path
-                if is_linux_target:
-                    outputs['linux'] = cloud_output_path
-                if is_android:
-                    if 'android' in config['platforms']:
-                        apk_path = os.path.join(build_dir, 'outputs', f"{config['app_name']}.apk")
-                        outputs['android'] = apk_path if os.path.exists(apk_path) else cloud_output_path
-                    if 'android_aab' in config['platforms']:
-                        aab_path = os.path.join(build_dir, 'outputs', f"{config['app_name']}.aab")
-                        outputs['android_aab'] = aab_path if os.path.exists(aab_path) else cloud_output_path
-                if is_ios:
-                    outputs['ios'] = cloud_output_path
-                    xcode_zip = os.path.join(build_dir, 'outputs', f"{config['app_name']}_xcode_project.zip")
-                    if os.path.exists(xcode_zip):
-                        outputs['ios_xcode'] = xcode_zip
+                downloaded_map = (build_progress.get(build_id) or {}).get('downloaded_outputs') or {}
+                if downloaded_map:
+                    outputs = dict(downloaded_map)
+                else:
+                    outputs = {}
+                    if is_windows:
+                        outputs['windows'] = cloud_output_path
+                    if is_macos_target:
+                        outputs['macos'] = cloud_output_path
+                    if is_linux_target:
+                        outputs['linux'] = cloud_output_path
+                    if is_android:
+                        if 'android' in config['platforms']:
+                            apk_path = os.path.join(build_dir, 'outputs', f"{config['app_name']}.apk")
+                            outputs['android'] = apk_path if os.path.exists(apk_path) else cloud_output_path
+                        if 'android_aab' in config['platforms']:
+                            aab_path = os.path.join(build_dir, 'outputs', f"{config['app_name']}.aab")
+                            outputs['android_aab'] = aab_path if os.path.exists(aab_path) else cloud_output_path
+                    if is_ios:
+                        outputs['ios'] = cloud_output_path
+                        xcode_zip = os.path.join(build_dir, 'outputs', f"{config['app_name']}_xcode_project.zip")
+                        if os.path.exists(xcode_zip):
+                            outputs['ios_xcode'] = xcode_zip
 
                 final_status = {
                     'status': 'completed',
@@ -7264,6 +7281,7 @@ def start_build():
             'package_name': data['package_name'],
             'web_url': data['web_url'],
             'platforms': data['platforms'],
+            'selected_outputs': data.get('selected_outputs') if isinstance(data.get('selected_outputs'), list) else None,
 
             'allow_zoom': data.get('allow_zoom', False),
             'enable_javascript': data.get('enable_javascript', False),
@@ -7938,9 +7956,12 @@ def download_build(build_id, platform):
             'android_aab': ('.aab',),
             'ios': ('.ipa',),
             'ios_xcode': ('_xcode_project.zip', '.zip'),
-            'windows': ('_windows.zip', '.exe', '.zip'),
+            'windows': ('.exe', '_windows.zip', '.zip'),
+            'windows_zip': ('_windows.zip', '.zip'),
             'macos': ('.dmg', '_macos.zip', '.zip'),
-            'linux': ('.tar.gz', '_linux.zip', '.zip')
+            'macos_zip': ('_macos.zip', '.zip'),
+            'linux': ('.tar.gz', '_linux.zip', '.zip'),
+            'linux_zip': ('_linux.zip', '.zip')
         }
         target_exts = ext_map.get(platform, ('.zip', '.apk'))
         for f in os.listdir(outputs_dir):

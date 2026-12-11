@@ -183,18 +183,107 @@ jobs:
       - name: Build Windows Executable
         run: flutter build windows --release --no-pub
 
-      - name: Package Windows Release (.zip)
+      - name: Package Selected Windows Deliverables (.exe Installer and/or .zip)
         shell: pwsh
         run: |
           $releaseDir = "build\windows\x64\runner\Release"
-          if (Test-Path $releaseDir) {
-            New-Item -ItemType Directory -Force -Path "build\dist"
-            Compress-Archive -Path "$releaseDir\*" -DestinationPath "build\dist\windows-app.zip" -Force
-            Write-Host "Successfully packaged build\dist\windows-app.zip"
-          } else {
+          if (-not (Test-Path $releaseDir)) {
             Write-Error "Release directory not found: $releaseDir"
             exit 1
           }
+          New-Item -ItemType Directory -Force -Path "build\dist" | Out-Null
+
+          $wantExe = $true
+          $wantZip = $false
+          $appName = "ieWebNative App"
+          $appVersion = "1.0.0"
+
+          if (Test-Path "build_deliverables.json") {
+            $meta = Get-Content "build_deliverables.json" -Raw | ConvertFrom-Json
+            if ($meta.app_name) { $appName = [string]$meta.app_name }
+            if ($meta.app_version) { $appVersion = [string]$meta.app_version }
+            if ($meta.selected_outputs) {
+              $outs = @($meta.selected_outputs)
+              $wantExe = $outs -contains "windows_exe"
+              $wantZip = $outs -contains "windows_zip"
+              if (-not $wantExe -and -not $wantZip) { $wantExe = $true }
+            }
+          }
+
+          if ($wantExe) {
+            $exeItem = Get-ChildItem -Path $releaseDir -Filter "*.exe" | Select-Object -First 1
+            if (-not $exeItem) {
+              Write-Error "Compiled Windows .exe not found in $releaseDir"
+              exit 1
+            }
+            $exeName = $exeItem.Name
+            $safeTitle = ($appName -replace '["{};]', '').Trim()
+            if (-not $safeTitle) { $safeTitle = "ieWebNative App" }
+            $safeDir = ($safeTitle -replace '[^a-zA-Z0-9 _.-]', '').Trim()
+            if (-not $safeDir) { $safeDir = "ieWebNativeApp" }
+            $safeVer = ($appVersion -replace '["{};]', '').Trim()
+            if (-not $safeVer) { $safeVer = "1.0.0" }
+
+            $iconLine = ""
+            if (Test-Path "windows\runner\resources\app_icon.ico") {
+              $iconLine = "SetupIconFile=windows\runner\resources\app_icon.ico"
+            }
+
+            $issContent = @"
+          [Setup]
+          AppId={{8F3B9C12-5D4E-4A89-9E21-$($safeDir -replace '\s+', '')}}
+          AppName=$safeTitle
+          AppVersion=$safeVer
+          AppPublisher=ieWebNative
+          DefaultDirName={autopf}\$safeDir
+          DefaultGroupName=$safeTitle
+          PrivilegesRequired=lowest
+          PrivilegesRequiredOverridesAllowed=dialog
+          OutputDir=build\dist
+          OutputBaseFilename=windows-installer
+          Compression=lzma2/fast
+          SolidCompression=yes
+          WizardStyle=modern
+          UninstallDisplayIcon={app}\$exeName
+          $iconLine
+
+          [Languages]
+          Name: "english"; MessagesFile: "compiler:Default.isl"
+
+          [Tasks]
+          Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
+
+          [Files]
+          Source: "build\windows\x64\runner\Release\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+          [Icons]
+          Name: "{group}\$safeTitle"; Filename: "{app}\$exeName"
+          Name: "{autodesktop}\$safeTitle"; Filename: "{app}\$exeName"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\$exeName"; Description: "{cm:LaunchProgram,$safeTitle}"; Flags: nowait postinstall skipifsilent
+          "@
+            $issLines = $issContent -split "`r?`n" | ForEach-Object { $_.TrimStart() }
+            [System.IO.File]::WriteAllLines("$PWD\installer.iss", $issLines, [System.Text.Encoding]::UTF8)
+
+            $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (-not (Test-Path $iscc)) {
+              choco install innosetup -y --no-progress
+            }
+            & $iscc "$PWD\installer.iss"
+            if (-not (Test-Path "build\dist\windows-installer.exe")) {
+              Write-Error "Inno Setup failed to produce build\dist\windows-installer.exe"
+              exit 1
+            }
+            Write-Host "Successfully built Windows installer: build\dist\windows-installer.exe"
+          }
+
+          if ($wantZip) {
+            Compress-Archive -Path "$releaseDir\*" -DestinationPath "build\dist\windows-app.zip" -Force
+            Write-Host "Successfully packaged build\dist\windows-app.zip"
+          }
+
+          Get-ChildItem "build\dist"
 
       - name: Get Build Info
         id: info
@@ -207,12 +296,21 @@ jobs:
           [System.IO.File]::AppendAllText($env:GITHUB_OUTPUT, "tag=$tag`n", [System.Text.Encoding]::UTF8)
           Write-Host "tag: $tag"
 
-      - name: Upload Windows Artifact
+      - name: Upload Windows Installer Artifact
+        if: hashFiles('build/dist/windows-installer.exe') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer-exe
+          path: build/dist/windows-installer.exe
+          retention-days: 7
+
+      - name: Upload Windows Portable ZIP Artifact
+        if: hashFiles('build/dist/windows-app.zip') != ''
         uses: actions/upload-artifact@v4
         with:
           name: windows-release
           path: build/dist/windows-app.zip
-          retention-days: 14
+          retention-days: 7
 
       - name: Create GitHub Release with Windows App
         uses: softprops/action-gh-release@v2
@@ -225,7 +323,7 @@ jobs:
             - Commit: ${{ github.sha }}
             - Workflow Run: ${{ github.run_id }}
           files: |
-            build/dist/windows-app.zip
+            build/dist/*
 
   build-macos:
     name: Build macOS Application (.dmg)
@@ -267,16 +365,30 @@ jobs:
       - name: Build macOS Application
         run: flutter build macos --release --no-pub
 
-      - name: Package macOS DMG
+      - name: Package Selected macOS Deliverables (.dmg and/or .zip)
         run: |
           mkdir -p "$GITHUB_WORKSPACE/build/dist"
           APP_NAME=$(find build/macos/Build/Products/Release -name "*.app" -maxdepth 1 -exec basename {} .app \;)
           if [ -z "$APP_NAME" ]; then APP_NAME="App"; fi
-          echo "Packaging application: $APP_NAME"
 
-          hdiutil create -volname "$APP_NAME" -srcfolder "build/macos/Build/Products/Release/$APP_NAME.app" -ov -format UDZO "$GITHUB_WORKSPACE/build/dist/$APP_NAME.dmg" || true
-          if [ ! -f "$GITHUB_WORKSPACE/build/dist/$APP_NAME.dmg" ]; then
-            hdiutil create -volname "$APP_NAME" -srcfolder "build/macos/Build/Products/Release" -ov -format UDZO "$GITHUB_WORKSPACE/build/dist/$APP_NAME.dmg" || true
+          WANT_DMG="true"
+          WANT_ZIP="false"
+          if [ -f "build_deliverables.json" ]; then
+            WANT_DMG=$(python3 -c 'import json; d=json.load(open("build_deliverables.json")).get("selected_outputs") or []; print("true" if (not d or "macos_dmg" in d) else "false")' 2>/dev/null || echo "true")
+            WANT_ZIP=$(python3 -c 'import json; d=json.load(open("build_deliverables.json")).get("selected_outputs") or []; print("true" if "macos_zip" in d else "false")' 2>/dev/null || echo "false")
+          fi
+
+          if [ "$WANT_DMG" = "true" ]; then
+            echo "Packaging macOS DMG: $APP_NAME.dmg"
+            hdiutil create -volname "$APP_NAME" -srcfolder "build/macos/Build/Products/Release/$APP_NAME.app" -ov -format UDZO "$GITHUB_WORKSPACE/build/dist/$APP_NAME.dmg" || true
+            if [ ! -f "$GITHUB_WORKSPACE/build/dist/$APP_NAME.dmg" ]; then
+              hdiutil create -volname "$APP_NAME" -srcfolder "build/macos/Build/Products/Release" -ov -format UDZO "$GITHUB_WORKSPACE/build/dist/$APP_NAME.dmg" || true
+            fi
+          fi
+
+          if [ "$WANT_ZIP" = "true" ]; then
+            echo "Packaging macOS ZIP: $APP_NAME-macos.zip"
+            (cd build/macos/Build/Products/Release && zip -qr "$GITHUB_WORKSPACE/build/dist/$APP_NAME-macos.zip" "$APP_NAME.app") || true
           fi
 
           ls -la "$GITHUB_WORKSPACE/build/dist"
@@ -292,10 +404,19 @@ jobs:
           echo "tag: ${BUILD_TAG}"
 
       - name: Upload macOS DMG Artifact
+        if: hashFiles('build/dist/*.dmg') != ''
         uses: actions/upload-artifact@v4
         with:
           name: macos-release-dmg
           path: build/dist/*.dmg
+          retention-days: 7
+
+      - name: Upload macOS ZIP Artifact
+        if: hashFiles('build/dist/*.zip') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-release-zip
+          path: build/dist/*.zip
           retention-days: 7
 
       - name: Create GitHub Release with macOS App
@@ -309,7 +430,7 @@ jobs:
             - Commit: ${{ github.sha }}
             - Workflow Run: ${{ github.run_id }}
           files: |
-            build/dist/*.dmg
+            build/dist/*
 
   build-linux:
     name: Build Linux Application
@@ -350,10 +471,22 @@ jobs:
           find "${HOME}/.pub-cache" linux -name "json.hpp" -path "*flutter_secure_storage_linux*" -exec sed -i 's/operator "" _json/operator ""_json/g' {} + 2>/dev/null || true
           flutter build linux --release --no-pub
 
-      - name: Package Linux Application
+      - name: Package Selected Linux Deliverables (.tar.gz and/or .zip)
         run: |
           mkdir -p "$GITHUB_WORKSPACE/build/dist"
-          (cd build/linux/x64/release/bundle && tar -czf "$GITHUB_WORKSPACE/build/dist/linux-app.tar.gz" .)
+          WANT_TARGZ="true"
+          WANT_ZIP="false"
+          if [ -f "build_deliverables.json" ]; then
+            WANT_TARGZ=$(python3 -c 'import json; d=json.load(open("build_deliverables.json")).get("selected_outputs") or []; print("true" if (not d or "linux_targz" in d) else "false")' 2>/dev/null || echo "true")
+            WANT_ZIP=$(python3 -c 'import json; d=json.load(open("build_deliverables.json")).get("selected_outputs") or []; print("true" if "linux_zip" in d else "false")' 2>/dev/null || echo "false")
+          fi
+
+          if [ "$WANT_TARGZ" = "true" ]; then
+            (cd build/linux/x64/release/bundle && tar -czf "$GITHUB_WORKSPACE/build/dist/linux-app.tar.gz" .)
+          fi
+          if [ "$WANT_ZIP" = "true" ]; then
+            (cd build/linux/x64/release/bundle && zip -qr "$GITHUB_WORKSPACE/build/dist/linux-app.zip" .)
+          fi
           ls -la "$GITHUB_WORKSPACE/build/dist"
 
       - name: Get Build Info
@@ -370,7 +503,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: linux-release
-          path: build/dist/linux-app.tar.gz
+          path: build/dist/*
           retention-days: 7
 
       - name: Create GitHub Release with Linux App
@@ -384,7 +517,7 @@ jobs:
             - Commit: ${{ github.sha }}
             - Workflow Run: ${{ github.run_id }}
           files: |
-            build/dist/linux-app.tar.gz
+            build/dist/*
 
   build-ios:
     name: Build iOS Application
@@ -420,90 +553,105 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cocoapods-
 
-      - name: Build iOS Application (Signed or Export)
+      - name: Build Selected iOS Deliverables (.ipa and/or Xcode Project)
         id: build_ios
         run: |
           set -e
           mkdir -p build/dist
 
-          # Check if Apple credentials are provided in ios_signing directory
-          if [ -f "ios_signing/certificate.p12" ] && [ -f "ios_signing/profile.mobileprovision" ]; then
-            echo "Apple signing credentials detected. Preparing secure keychain..."
+          WANT_IPA="true"
+          WANT_XCODE="false"
+          if [ -f "build_deliverables.json" ]; then
+            WANT_IPA=$(python3 -c 'import json; d=json.load(open("build_deliverables.json")).get("selected_outputs") or []; print("true" if (not d or "ios_ipa" in d) else "false")' 2>/dev/null || echo "true")
+            WANT_XCODE=$(python3 -c 'import json; d=json.load(open("build_deliverables.json")).get("selected_outputs") or []; print("true" if "ios_xcode" in d else "false")' 2>/dev/null || echo "false")
+          fi
 
-            KEYCHAIN_PATH=$RUNNER_TEMP/build.keychain
-            KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
-            security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
-            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-            security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          if [ "$WANT_IPA" = "true" ]; then
+            # Check if Apple credentials are provided in ios_signing directory
+            if [ -f "ios_signing/certificate.p12" ] && [ -f "ios_signing/profile.mobileprovision" ]; then
+              echo "Apple signing credentials detected. Preparing secure keychain..."
 
-            CERT_PASS=""
-            if [ -f "ios_signing/password.txt" ]; then
-              CERT_PASS=$(cat ios_signing/password.txt)
-            fi
+              KEYCHAIN_PATH=$RUNNER_TEMP/build.keychain
+              KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
+              security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+              security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+              security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
-            security import "ios_signing/certificate.p12" -k "$KEYCHAIN_PATH" -P "$CERT_PASS" -T /usr/bin/codesign -T /usr/bin/security
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+              CERT_PASS=""
+              if [ -f "ios_signing/password.txt" ]; then
+                CERT_PASS=$(cat ios_signing/password.txt)
+              fi
 
-            mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
-            PROFILE_UUID=$(strings ios_signing/profile.mobileprovision | grep -A1 '<key>UUID</key>' | tail -n1 | sed -e 's/.*<string>//' -e 's/<\/string>.*//')
-            cp ios_signing/profile.mobileprovision ~/Library/MobileDevice/Provisioning\ Profiles/${PROFILE_UUID}.mobileprovision
-            echo "Installed profile UUID: $PROFILE_UUID"
+              security import "ios_signing/certificate.p12" -k "$KEYCHAIN_PATH" -P "$CERT_PASS" -T /usr/bin/codesign -T /usr/bin/security
+              security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
 
-            TEAM_ID=$(strings ios_signing/profile.mobileprovision | grep -A1 '<key>TeamIdentifier</key>' | tail -n1 | sed -e 's/.*<string>//' -e 's/<\/string>.*//')
-            PROFILE_NAME=$(strings ios_signing/profile.mobileprovision | grep -A1 '<key>Name</key>' | tail -n1 | sed -e 's/.*<string>//' -e 's/<\/string>.*//')
+              mkdir -p ~/Library/MobileDevice/Provisioning\ Profiles
+              PROFILE_UUID=$(strings ios_signing/profile.mobileprovision | grep -A1 '<key>UUID</key>' | tail -n1 | sed -e 's/.*<string>//' -e 's/<\/string>.*//')
+              cp ios_signing/profile.mobileprovision ~/Library/MobileDevice/Provisioning\ Profiles/${PROFILE_UUID}.mobileprovision
+              echo "Installed profile UUID: $PROFILE_UUID"
 
-            BUNDLE_ID=$(grep -m1 "PRODUCT_BUNDLE_IDENTIFIER" ios/Runner.xcodeproj/project.pbxproj | tr -d ' \t;' | cut -d'=' -f2 || echo "com.example.app")
+              TEAM_ID=$(strings ios_signing/profile.mobileprovision | grep -A1 '<key>TeamIdentifier</key>' | tail -n1 | sed -e 's/.*<string>//' -e 's/<\/string>.*//')
+              PROFILE_NAME=$(strings ios_signing/profile.mobileprovision | grep -A1 '<key>Name</key>' | tail -n1 | sed -e 's/.*<string>//' -e 's/<\/string>.*//')
 
-            echo '<?xml version="1.0" encoding="UTF-8"?>' > ExportOptions.plist
-            echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' >> ExportOptions.plist
-            echo '<plist version="1.0">' >> ExportOptions.plist
-            echo '<dict>' >> ExportOptions.plist
-            echo '    <key>method</key>' >> ExportOptions.plist
-            echo '    <string>app-store</string>' >> ExportOptions.plist
-            echo "    <key>teamID</key>" >> ExportOptions.plist
-            echo "    <string>$TEAM_ID</string>" >> ExportOptions.plist
-            echo '    <key>provisioningProfiles</key>' >> ExportOptions.plist
-            echo '    <dict>' >> ExportOptions.plist
-            echo "        <key>$BUNDLE_ID</key>" >> ExportOptions.plist
-            echo "        <string>$PROFILE_NAME</string>" >> ExportOptions.plist
-            echo '    </dict>' >> ExportOptions.plist
-            echo '    <key>signingCertificate</key>' >> ExportOptions.plist
-            echo '    <string>Apple Distribution</string>' >> ExportOptions.plist
-            echo '    <key>signingStyle</key>' >> ExportOptions.plist
-            echo '    <string>manual</string>' >> ExportOptions.plist
-            echo '    <key>stripSwiftSymbols</key>' >> ExportOptions.plist
-            echo '    <true/>' >> ExportOptions.plist
-            echo '    <key>compileBitcode</key>' >> ExportOptions.plist
-            echo '    <false/>' >> ExportOptions.plist
-            echo '</dict>' >> ExportOptions.plist
-            echo '</plist>' >> ExportOptions.plist
+              BUNDLE_ID=$(grep -m1 "PRODUCT_BUNDLE_IDENTIFIER" ios/Runner.xcodeproj/project.pbxproj | tr -d ' \t;' | cut -d'=' -f2 || echo "com.example.app")
 
-            echo "Building signed IPA with ExportOptions.plist..."
-            if flutter build ipa --release --no-pub --export-options-plist=ExportOptions.plist; then
-              find build/ios/ipa -name "*.ipa" -exec cp {} build/dist/app-release.ipa \;
-              echo "Signed IPA build succeeded!"
+              echo '<?xml version="1.0" encoding="UTF-8"?>' > ExportOptions.plist
+              echo '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">' >> ExportOptions.plist
+              echo '<plist version="1.0">' >> ExportOptions.plist
+              echo '<dict>' >> ExportOptions.plist
+              echo '    <key>method</key>' >> ExportOptions.plist
+              echo '    <string>app-store</string>' >> ExportOptions.plist
+              echo "    <key>teamID</key>" >> ExportOptions.plist
+              echo "    <string>$TEAM_ID</string>" >> ExportOptions.plist
+              echo '    <key>provisioningProfiles</key>' >> ExportOptions.plist
+              echo '    <dict>' >> ExportOptions.plist
+              echo "        <key>$BUNDLE_ID</key>" >> ExportOptions.plist
+              echo "        <string>$PROFILE_NAME</string>" >> ExportOptions.plist
+              echo '    </dict>' >> ExportOptions.plist
+              echo '    <key>signingCertificate</key>' >> ExportOptions.plist
+              echo '    <string>Apple Distribution</string>' >> ExportOptions.plist
+              echo '    <key>signingStyle</key>' >> ExportOptions.plist
+              echo '    <string>manual</string>' >> ExportOptions.plist
+              echo '    <key>stripSwiftSymbols</key>' >> ExportOptions.plist
+              echo '    <true/>' >> ExportOptions.plist
+              echo '    <key>compileBitcode</key>' >> ExportOptions.plist
+              echo '    <false/>' >> ExportOptions.plist
+              echo '</dict>' >> ExportOptions.plist
+              echo '</plist>' >> ExportOptions.plist
+
+              echo "Building signed IPA with ExportOptions.plist..."
+              if flutter build ipa --release --no-pub --export-options-plist=ExportOptions.plist; then
+                find build/ios/ipa -name "*.ipa" -exec cp {} build/dist/app-release.ipa \;
+                echo "Signed IPA build succeeded!"
+              else
+                echo "Signed IPA build fallback to unsigned export..."
+                flutter build ios --release --no-pub --no-codesign
+                mkdir -p Payload
+                cp -r build/ios/iphoneos/Runner.app Payload/
+                zip -qr build/dist/app-release.ipa Payload
+                rm -rf Payload
+              fi
+
+              security delete-keychain "$KEYCHAIN_PATH" || true
             else
-              echo "Signed IPA build fallback to unsigned export..."
+              echo "No signing credentials provided. Building unsigned iOS .ipa..."
               flutter build ios --release --no-pub --no-codesign
+
               mkdir -p Payload
               cp -r build/ios/iphoneos/Runner.app Payload/
               zip -qr build/dist/app-release.ipa Payload
               rm -rf Payload
             fi
-
-            security delete-keychain "$KEYCHAIN_PATH" || true
           else
-            echo "No signing credentials provided. Building unsigned iOS app & TestFlight Xcode project..."
-            flutter build ios --release --no-pub --no-codesign
-
-            mkdir -p Payload
-            cp -r build/ios/iphoneos/Runner.app Payload/
-            zip -qr build/dist/app-release.ipa Payload
-            rm -rf Payload
+            echo "Skipping .ipa compilation (Xcode Project only selected)..."
+            flutter build ios --config-only --no-pub --no-codesign || true
           fi
 
-          echo "Packaging Xcode project for TestFlight..."
-          zip -qr build/dist/xcode-project.zip ios/
+          if [ "$WANT_XCODE" = "true" ]; then
+            echo "Packaging Xcode project archive..."
+            zip -qr build/dist/xcode-project.zip ios/
+          fi
+
           echo "Build artifacts ready in build/dist:"
           ls -la build/dist
 
@@ -518,18 +666,20 @@ jobs:
           echo "tag: ${BUILD_TAG}"
 
       - name: Upload iOS IPA Artifact
+        if: hashFiles('build/dist/app-release.ipa') != ''
         uses: actions/upload-artifact@v4
         with:
           name: ios-ipa-release
           path: build/dist/app-release.ipa
-          retention-days: 14
+          retention-days: 7
 
       - name: Upload Xcode Project Artifact
+        if: hashFiles('build/dist/xcode-project.zip') != ''
         uses: actions/upload-artifact@v4
         with:
           name: ios-xcode-project
           path: build/dist/xcode-project.zip
-          retention-days: 14
+          retention-days: 7
 
       - name: Publish to Apple App Store Connect / TestFlight
         if: hashFiles('store_publishing/app_store_key.p8') != '' && hashFiles('store_publishing/app_store_config.json') != '' && hashFiles('build/dist/app-release.ipa') != ''
@@ -567,5 +717,4 @@ jobs:
             - Commit: ${{ github.sha }}
             - Workflow Run: ${{ github.run_id }}
           files: |
-            build/dist/app-release.ipa
-            build/dist/xcode-project.zip
+            build/dist/*
