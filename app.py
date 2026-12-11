@@ -2333,7 +2333,11 @@ def build_via_github_actions(build_id, project_dir, build_dir, config, target_pl
             releases = r_rel.json()
             for rel in releases:
                 if branch_name in rel.get('tag_name', ''):
-                    for asset in rel.get('assets', []):
+                    rel_assets = sorted(
+                        rel.get('assets', []),
+                        key=lambda a: 0 if a.get('name', '').lower().endswith(('.dmg', '.ipa', '.apk', '.aab', '.exe', '.tar.gz')) else 1
+                    )
+                    for asset in rel_assets:
                         name_lower = asset['name'].lower()
                         match = False
                         if target_platform == 'windows':
