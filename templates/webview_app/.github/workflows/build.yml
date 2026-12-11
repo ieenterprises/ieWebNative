@@ -227,7 +227,7 @@ jobs:
 
   build-macos:
     name: Build macOS Application (.dmg)
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     if: "contains(github.ref_name, 'macos') || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'macos' || inputs.platform == 'all'))"
     timeout-minutes: 25
 
@@ -391,7 +391,7 @@ jobs:
 
   build-ios:
     name: Build iOS Application
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     if: "contains(github.ref_name, 'ios') || (github.event_name == 'workflow_dispatch' && (inputs.platform == 'ios' || inputs.platform == 'all'))"
     timeout-minutes: 30
 
