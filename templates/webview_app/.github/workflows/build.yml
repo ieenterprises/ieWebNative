@@ -58,10 +58,12 @@ jobs:
           fi
 
       - name: Build Android APK
-        run: flutter build apk --release
+        id: build_apk
+        run: flutter build apk --release --no-pub
 
       - name: Build Android App Bundle (AAB)
-        run: flutter build appbundle --release || true
+        id: build_aab
+        run: flutter build appbundle --release --no-pub || true
 
       - name: Prepare Release Artifacts
         run: |
@@ -85,19 +87,20 @@ jobs:
           echo "tag: ${BUILD_TAG}"
 
       - name: Upload APK Artifact
+        if: hashFiles('build/dist/app-release.apk') != ''
         uses: actions/upload-artifact@v4
         with:
           name: app-release
           path: build/dist/app-release.apk
-          retention-days: 14
+          retention-days: 7
 
       - name: Upload AAB Artifact
+        if: hashFiles('build/dist/app-release.aab') != ''
         uses: actions/upload-artifact@v4
-        if: always()
         with:
           name: app-bundle
           path: build/dist/app-release.aab
-          retention-days: 14
+          retention-days: 7
 
       - name: Prepare Google Play Publishing Config
         if: hashFiles('store_publishing/google_play_key.json') != '' && hashFiles('build/dist/app-release.aab') != ''
@@ -139,8 +142,7 @@ jobs:
             - Commit: ${{ github.sha }}
             - Workflow Run: ${{ github.run_id }}
           files: |
-            build/dist/app-release.apk
-            build/dist/app-release.aab
+            build/dist/app-release.*
 
   build-windows:
     name: Build Windows Application
@@ -179,7 +181,7 @@ jobs:
           }
 
       - name: Build Windows Executable
-        run: flutter build windows --release
+        run: flutter build windows --release --no-pub
 
       - name: Package Windows Release (.zip)
         shell: pwsh
@@ -254,10 +256,18 @@ jobs:
             dart run icons_launcher:create || true
           fi
 
-      - name: Build macOS Application
-        run: flutter build macos --release
+      - name: Cache macOS CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-cocoapods-${{ hashFiles('pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cocoapods-
 
-      - name: Package macOS DMG and ZIP
+      - name: Build macOS Application
+        run: flutter build macos --release --no-pub
+
+      - name: Package macOS DMG
         run: |
           mkdir -p "$GITHUB_WORKSPACE/build/dist"
           APP_NAME=$(find build/macos/Build/Products/Release -name "*.app" -maxdepth 1 -exec basename {} .app \;)
@@ -268,8 +278,6 @@ jobs:
           if [ ! -f "$GITHUB_WORKSPACE/build/dist/$APP_NAME.dmg" ]; then
             hdiutil create -volname "$APP_NAME" -srcfolder "build/macos/Build/Products/Release" -ov -format UDZO "$GITHUB_WORKSPACE/build/dist/$APP_NAME.dmg" || true
           fi
-
-          (cd build/macos/Build/Products/Release && zip -r "$GITHUB_WORKSPACE/build/dist/$APP_NAME-macos.zip" "$APP_NAME.app") || true
 
           ls -la "$GITHUB_WORKSPACE/build/dist"
 
@@ -288,14 +296,7 @@ jobs:
         with:
           name: macos-release-dmg
           path: build/dist/*.dmg
-          retention-days: 14
-
-      - name: Upload macOS ZIP Artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: macos-release-zip
-          path: build/dist/*.zip
-          retention-days: 14
+          retention-days: 7
 
       - name: Create GitHub Release with macOS App
         uses: softprops/action-gh-release@v2
@@ -309,7 +310,6 @@ jobs:
             - Workflow Run: ${{ github.run_id }}
           files: |
             build/dist/*.dmg
-            build/dist/*.zip
 
   build-linux:
     name: Build Linux Application
@@ -348,12 +348,12 @@ jobs:
       - name: Build Linux Application
         run: |
           find "${HOME}/.pub-cache" linux -name "json.hpp" -path "*flutter_secure_storage_linux*" -exec sed -i 's/operator "" _json/operator ""_json/g' {} + 2>/dev/null || true
-          flutter build linux --release
+          flutter build linux --release --no-pub
 
       - name: Package Linux Application
         run: |
           mkdir -p "$GITHUB_WORKSPACE/build/dist"
-          (cd build/linux/x64/release/bundle && tar -czvf "$GITHUB_WORKSPACE/build/dist/linux-app.tar.gz" . && zip -r "$GITHUB_WORKSPACE/build/dist/linux-app.zip" .) || true
+          (cd build/linux/x64/release/bundle && tar -czf "$GITHUB_WORKSPACE/build/dist/linux-app.tar.gz" .)
           ls -la "$GITHUB_WORKSPACE/build/dist"
 
       - name: Get Build Info
@@ -370,10 +370,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: linux-release
-          path: |
-            build/dist/linux-app.tar.gz
-            build/dist/linux-app.zip
-          retention-days: 14
+          path: build/dist/linux-app.tar.gz
+          retention-days: 7
 
       - name: Create GitHub Release with Linux App
         uses: softprops/action-gh-release@v2
@@ -387,7 +385,6 @@ jobs:
             - Workflow Run: ${{ github.run_id }}
           files: |
             build/dist/linux-app.tar.gz
-            build/dist/linux-app.zip
 
   build-ios:
     name: Build iOS Application
@@ -414,6 +411,14 @@ jobs:
           if [ -f "icons_launcher.yaml" ] && [ -f "assets/icon.png" ]; then
             dart run icons_launcher:create || true
           fi
+
+      - name: Cache iOS CocoaPods
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/CocoaPods
+          key: ${{ runner.os }}-cocoapods-${{ hashFiles('pubspec.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cocoapods-
 
       - name: Build iOS Application (Signed or Export)
         id: build_ios
@@ -474,31 +479,31 @@ jobs:
             echo '</plist>' >> ExportOptions.plist
 
             echo "Building signed IPA with ExportOptions.plist..."
-            if flutter build ipa --release --export-options-plist=ExportOptions.plist; then
+            if flutter build ipa --release --no-pub --export-options-plist=ExportOptions.plist; then
               find build/ios/ipa -name "*.ipa" -exec cp {} build/dist/app-release.ipa \;
               echo "Signed IPA build succeeded!"
             else
               echo "Signed IPA build fallback to unsigned export..."
-              flutter build ios --release --no-codesign
+              flutter build ios --release --no-pub --no-codesign
               mkdir -p Payload
               cp -r build/ios/iphoneos/Runner.app Payload/
-              zip -r build/dist/app-release.ipa Payload
+              zip -qr build/dist/app-release.ipa Payload
               rm -rf Payload
             fi
 
             security delete-keychain "$KEYCHAIN_PATH" || true
           else
             echo "No signing credentials provided. Building unsigned iOS app & TestFlight Xcode project..."
-            flutter build ios --release --no-codesign
+            flutter build ios --release --no-pub --no-codesign
 
             mkdir -p Payload
             cp -r build/ios/iphoneos/Runner.app Payload/
-            zip -r build/dist/app-release.ipa Payload
+            zip -qr build/dist/app-release.ipa Payload
             rm -rf Payload
           fi
 
           echo "Packaging Xcode project for TestFlight..."
-          zip -r build/dist/xcode-project.zip ios/
+          zip -qr build/dist/xcode-project.zip ios/
           echo "Build artifacts ready in build/dist:"
           ls -la build/dist
 

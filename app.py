@@ -2099,6 +2099,122 @@ def rename_app(project_dir, app_name, package_name):
         print(f"Rename error: {e}")
         return False
 
+def _prune_workflow_to_single_platform(project_dir, target_platform, config=None):
+    """
+    Rewrites project_dir/.github/workflows/build.yml so it ONLY contains the single
+    requested platform job (1/1 check in GitHub Actions, zero skipped jobs) and avoids
+    building both APK and AAB unless needed.
+    """
+    wf_path = os.path.join(project_dir, '.github', 'workflows', 'build.yml')
+    if not os.path.exists(wf_path):
+        return
+    try:
+        with open(wf_path, 'r', encoding='utf-8') as f:
+            raw = f.read()
+
+        if '\njobs:\n' not in raw:
+            return
+
+        header, jobs_body = raw.split('\njobs:\n', 1)
+        job_key_map = {
+            'android': 'build-android',
+            'android_aab': 'build-android',
+            'windows': 'build-windows',
+            'macos': 'build-macos',
+            'linux': 'build-linux',
+            'ios': 'build-ios',
+        }
+        wanted_job = job_key_map.get(target_platform)
+        if not wanted_job:
+            return
+
+        # Split jobs_body into top-level job blocks (2-space indent: "  build-xyz:")
+        matches = list(re.finditer(r'(?m)^  (build-[a-z0-9_-]+):\s*$', jobs_body))
+        kept_block = None
+        for idx, m in enumerate(matches):
+            j_name = m.group(1)
+            start = m.start()
+            end = matches[idx + 1].start() if idx + 1 < len(matches) else len(jobs_body)
+            if j_name == wanted_job:
+                kept_block = jobs_body[start:end]
+                break
+
+        if not kept_block:
+            return
+
+        # Remove job-level "    if: ..." line so the single job runs unconditionally
+        kept_block = re.sub(r'(?m)^    if:.*\n', '', kept_block, count=1)
+
+        cfg = config or {}
+        if target_platform == 'android' and not cfg.get('enable_google_play_publish'):
+            kept_block = kept_block.replace(
+                '    name: Build Android (APK & AAB)',
+                '    name: Build Android APK'
+            )
+            kept_block = re.sub(
+                r'\n      - name: Build Android App Bundle \(AAB\)\n        id: build_aab\n        run: [^\n]+',
+                '',
+                kept_block
+            )
+        elif target_platform == 'android_aab':
+            kept_block = kept_block.replace(
+                '    name: Build Android (APK & AAB)',
+                '    name: Build Android App Bundle (.aab)'
+            )
+            kept_block = re.sub(
+                r'\n      - name: Build Android APK\n        id: build_apk\n        run: [^\n]+',
+                '',
+                kept_block
+            )
+            kept_block = kept_block.replace(
+                'run: flutter build appbundle --release --no-pub || true',
+                'run: flutter build appbundle --release --no-pub'
+            )
+
+        pruned = f"{header}\njobs:\n{kept_block.rstrip()}\n"
+        with open(wf_path, 'w', encoding='utf-8') as f:
+            f.write(pruned)
+    except Exception as pe:
+        logger.warning(f"Could not prune workflow for {target_platform}: {pe}")
+
+
+def _cleanup_remote_build_branches(github_owner, github_repo, headers, current_branch):
+    """Always delete current_branch and sweep any orphaned stale build-* branches."""
+    try:
+        requests.delete(
+            f"https://api.github.com/repos/{github_owner}/{github_repo}/git/refs/heads/{current_branch}",
+            headers=headers,
+            timeout=10
+        )
+    except Exception as e:
+        logger.warning(f"Failed to delete remote branch {current_branch}: {e}")
+
+    # Best-effort sweep of old orphaned build-* branches that have no active running build
+    try:
+        active_prefixes = set()
+        for bid, binfo in list(build_progress.items()):
+            if isinstance(binfo, dict) and binfo.get('status') in ('preparing', 'building', 'queued'):
+                active_prefixes.add(bid[:8])
+
+        r_br = requests.get(
+            f"https://api.github.com/repos/{github_owner}/{github_repo}/branches?per_page=50",
+            headers=headers,
+            timeout=10
+        )
+        if r_br.status_code == 200:
+            for br in r_br.json():
+                bname = br.get('name', '')
+                if bname.startswith('build-') and bname != current_branch:
+                    if not any(pref and pref in bname for pref in active_prefixes):
+                        requests.delete(
+                            f"https://api.github.com/repos/{github_owner}/{github_repo}/git/refs/heads/{bname}",
+                            headers=headers,
+                            timeout=8
+                        )
+    except Exception:
+        pass
+
+
 def build_via_github_actions(build_id, project_dir, build_dir, config, target_platform='android'):
     """Trigger GitHub Actions cloud build and download the resulting APK or Windows Zip"""
     github_token = os.getenv('GITHUB_TOKEN')
@@ -2193,6 +2309,9 @@ def build_via_github_actions(build_id, project_dir, build_dir, config, target_pl
         message=f'Preparing {platform_label} build in Cloud Builder...'
     )
 
+    # Prune workflow so GitHub Actions ONLY initiates the single selected platform job
+    _prune_workflow_to_single_platform(project_dir, target_platform, config)
+
     # Ensure git is initialized in project_dir
     subprocess.run(['git', 'init'], cwd=project_dir, check=True, capture_output=True)
     subprocess.run(['git', 'config', 'user.name', 'ieWebNative Cloud Builder'], cwd=project_dir, check=True, capture_output=True)
@@ -2211,99 +2330,108 @@ def build_via_github_actions(build_id, project_dir, build_dir, config, target_pl
     if push_res.returncode != 0:
         raise RuntimeError(f"Failed to push build branch to remote: {push_res.stderr}")
 
-    logger.info(f"Pushed branch {branch_name} to remote. Waiting for workflow run...")
-    check_build_cancelled(build_id)
-    set_build_progress(
-        build_id,
-        status='building',
-        progress=35,
-        message='Cloud build server queued...'
-    )
-
-    # Wait for workflow run to start on branch
-    run_id = None
-    start_wait = time.time()
-    while time.time() - start_wait < 60:
+    def _poll_and_download():
+        logger.info(f"Pushed branch {branch_name} to remote. Waiting for workflow run...")
         check_build_cancelled(build_id)
-        time.sleep(3)
-        try:
-            r = requests.get(
-                f"https://api.github.com/repos/{github_owner}/{github_repo}/actions/runs?branch={branch_name}",
-                headers=headers,
-                timeout=15
-            )
-            if r.status_code == 200:
-                runs = r.json().get('workflow_runs', [])
-                if runs:
-                    run_id = runs[0]['id']
-                    break
-        except Exception as e:
-            if isinstance(e, BuildCancelledException):
-                raise
-            logger.warning(f"Error checking workflow runs: {e}")
+        set_build_progress(
+            build_id,
+            status='building',
+            progress=35,
+            message='Cloud build server queued...'
+        )
 
-    check_build_cancelled(build_id)
-    if not run_id:
-        raise RuntimeError("Cloud build workflow run did not start within 60 seconds.")
-
-    logger.info(f"Workflow run {run_id} started for branch {branch_name}.")
-    if build_id in build_progress:
-        build_progress[build_id]['github_run_id'] = run_id
-
-    # Poll workflow run until completion (timeout 25 mins)
-    start_run = time.time()
-    while time.time() - start_run < 1500:
-        check_build_cancelled(build_id)
-        time.sleep(5)
-        try:
-            # Check if cancellation was requested
-            if is_build_cancelled(build_id):
-                try:
-                    requests.post(
-                        f"https://api.github.com/repos/{github_owner}/{github_repo}/actions/runs/{run_id}/cancel",
-                        headers=headers,
-                        timeout=10
-                    )
-                except Exception:
-                    pass
-                raise BuildCancelledException("Build cancelled by user.")
-
-            r = requests.get(
-                f"https://api.github.com/repos/{github_owner}/{github_repo}/actions/runs/{run_id}",
-                headers=headers,
-                timeout=15
-            )
-            if r.status_code != 200:
-                continue
-
-            run_data = r.json()
-            run_status = run_data.get('status')
-            run_conclusion = run_data.get('conclusion')
-
-            if run_status == 'in_progress':
-                elapsed = time.time() - start_run
-                current_pct = min(88, int(40 + (elapsed / 240.0) * 45))
-                set_build_progress(
-                    build_id,
-                    status='building',
-                    progress=current_pct,
-                    message=f"Compiling {platform_label} on Cloud Server... ({int(elapsed)}s)"
+        # Wait for workflow run to start on branch
+        run_id = None
+        start_wait = time.time()
+        while time.time() - start_wait < 60:
+            check_build_cancelled(build_id)
+            time.sleep(2)
+            try:
+                r = requests.get(
+                    f"https://api.github.com/repos/{github_owner}/{github_repo}/actions/runs?branch={branch_name}",
+                    headers=headers,
+                    timeout=15
                 )
-            elif run_status == 'completed':
-                if run_conclusion == 'success':
+                if r.status_code == 200:
+                    runs = r.json().get('workflow_runs', [])
+                    if runs:
+                        run_id = runs[0]['id']
+                        break
+            except Exception as e:
+                if isinstance(e, BuildCancelledException):
+                    raise
+                logger.warning(f"Error checking workflow runs: {e}")
+
+        check_build_cancelled(build_id)
+        if not run_id:
+            raise RuntimeError("Cloud build workflow run did not start within 60 seconds.")
+
+        logger.info(f"Workflow run {run_id} started for branch {branch_name}.")
+        if build_id in build_progress:
+            build_progress[build_id]['github_run_id'] = run_id
+
+        # Poll workflow run until completion (timeout 25 mins)
+        start_run = time.time()
+        while time.time() - start_run < 1500:
+            check_build_cancelled(build_id)
+            time.sleep(3)
+            try:
+                # Check if cancellation was requested
+                if is_build_cancelled(build_id):
+                    try:
+                        requests.post(
+                            f"https://api.github.com/repos/{github_owner}/{github_repo}/actions/runs/{run_id}/cancel",
+                            headers=headers,
+                            timeout=10
+                        )
+                    except Exception:
+                        pass
+                    raise BuildCancelledException("Build cancelled by user.")
+
+                r = requests.get(
+                    f"https://api.github.com/repos/{github_owner}/{github_repo}/actions/runs/{run_id}",
+                    headers=headers,
+                    timeout=15
+                )
+                if r.status_code != 200:
+                    continue
+
+                run_data = r.json()
+                run_status = run_data.get('status')
+                run_conclusion = run_data.get('conclusion')
+
+                if run_status == 'in_progress':
+                    elapsed = time.time() - start_run
+                    current_pct = min(88, int(40 + (elapsed / 180.0) * 45))
                     set_build_progress(
                         build_id,
                         status='building',
-                        progress=92,
-                        message=f'Build succeeded! Downloading {platform_label} files...'
+                        progress=current_pct,
+                        message=f"Compiling {platform_label} on Cloud Server... ({int(elapsed)}s)"
                     )
-                    break
-                else:
-                    raise RuntimeError(f"Cloud build failed (conclusion: {run_conclusion}).")
-        except Exception as e:
-            if isinstance(e, BuildCancelledException) or "Cloud build failed" in str(e) or "Build cancelled by user" in str(e):
-                raise
-            logger.warning(f"Polling error: {e}")
+                elif run_status == 'completed':
+                    if run_conclusion == 'success':
+                        set_build_progress(
+                            build_id,
+                            status='building',
+                            progress=92,
+                            message=f'Build succeeded! Downloading {platform_label} files...'
+                        )
+                        break
+                    else:
+                        raise RuntimeError(f"Cloud build failed (conclusion: {run_conclusion}).")
+            except Exception as e:
+                if isinstance(e, BuildCancelledException) or "Cloud build failed" in str(e) or "Build cancelled by user" in str(e):
+                    raise
+                logger.warning(f"Polling error: {e}")
+
+        return run_id
+
+    try:
+        run_id = _poll_and_download()
+    except Exception:
+        _cleanup_remote_build_branches(github_owner, github_repo, headers, branch_name)
+        raise
 
     output_dir = os.path.join(build_dir, 'outputs')
     os.makedirs(output_dir, exist_ok=True)
@@ -2541,18 +2669,11 @@ def build_via_github_actions(build_id, project_dir, build_dir, config, target_pl
         except Exception as e:
             logger.warning(f"Could not download artifact: {e}")
 
+    # Always clean up remote branch (and sweep any stale orphaned build-* branches)
+    _cleanup_remote_build_branches(github_owner, github_repo, headers, branch_name)
+
     if not downloaded or not os.path.exists(final_output_path):
         raise RuntimeError(f"Cloud build finished, but could not download the {platform_label} artifact.")
-
-    # Clean up remote branch
-    try:
-        requests.delete(
-            f"https://api.github.com/repos/{github_owner}/{github_repo}/git/refs/heads/{branch_name}",
-            headers=headers,
-            timeout=10
-        )
-    except Exception as e:
-        logger.warning(f"Failed to delete remote branch {branch_name}: {e}")
 
     return final_output_path
 
